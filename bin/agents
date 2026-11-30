@@ -8,9 +8,12 @@
 # When one agent asks another in the background (gask, xask, cask, lask, team), that agent's pane shows the
 # call live and its title shows what it is working on; Enter in the live view (or `trio live`) brings the
 # interactive agent back at once. TRIO_LIVE=0 keeps titles only; TRIO_LIVE=off turns it off.
-#   trio            the repo you are in, else the folder you used last time
-#   trio my-repo     a folder with that name (or starting with it) under $TRIO_REPOS
-#                   (default ~/Documents/GitHub:~/code:~/src:~/Developer)
+#   trio            a new session right where you are: in a repo it is that project's session, anywhere
+#                   else a plain one. Pick or change the project later with `trio project` (a list of your
+#                   recent projects and the git repos under $TRIO_REPOS; type part of a name to narrow it).
+#   trio my-repo     the project with that name (or starting with it) under $TRIO_REPOS
+#                   (default ~/Documents/GitHub:~/code:~/src:~/Developer); rejoins its session if one is running
+#   trio resume     running sessions, pick one to go back to · trio close ends one
 # One tmux window with Claude, Grok, Gemini, a local-model pane and a TEAM command strip, all in <dir>.
 # A CODEX pane is added when `codex` is installed (middle column under Grok; Gemini and the local model form the
 # right column). Without codex the layout is the classic Claude | Grok / Gemini / local one.
@@ -23,7 +26,7 @@
 #   --fresh   close the existing session for this folder and build a new one (ends the agents in it)
 #   --new     open another session for a folder that already has one (also offered when you run trio and
 #             the session is already on screen in another window)
-# Re-running for the same dir re-attaches to the existing session.
+# `trio <name>` for a project that is already running re-joins that session; bare `trio` always starts a new one.
 # TRIO_ON_START="command" runs once, in a second tmux window named "auto", each time a session is
 # created (not on re-attach): use it for start-up chores. Look at it with Ctrl-b 1, back with Ctrl-b 0.
 # Without TRIO_ON_START, a session in a git repo starts `trio train --auto` there instead, but only after you
@@ -52,16 +55,305 @@ trio_load_config() {
 }
 trio_load_config
 
+# ---------- shared helpers ------------------------------------------------------------------------
+
+trio_cfg_dir() { print -r -- "${XDG_CONFIG_HOME:-$HOME/.config}/trio"; }
+
+trio_roots() {   # the folders that hold your repos, one per line (only those that exist)
+  local base
+  for base in ${(s.:.)${TRIO_REPOS:-$HOME/Documents/GitHub:$HOME/code:$HOME/src:$HOME/Developer}}; do
+    base="${base/#\~/$HOME}"
+    [[ -d "$base" ]] && print -r -- "$base"
+  done
+}
+
+# trio_resolve <path|name>: sets REPLY to the folder, or says why not and returns 1
+trio_resolve() {
+  setopt local_options extended_glob
+  local arg="$1" base found=""
+  local -a matches
+  if [[ ! -d "$arg" ]]; then
+    for base in ${(f)"$(trio_roots)"}; do
+      if [[ -d "$base/$arg" ]]; then found="$base/$arg"; break; fi
+      matches=("$base"/(#i)${arg}*(N/))
+      if (( ${#matches} == 1 )); then found="${matches[1]}"; break
+      elif (( ${#matches} > 1 )); then
+        echo "trio: '$arg' matches several folders in $base:" >&2
+        printf '  %s\n' "${matches[@]:t}" >&2; return 1
+      fi
+    done
+    [[ -n "$found" ]] || { echo "trio: no folder called '$arg' (looked in ${TRIO_REPOS:-~/Documents/GitHub, ~/code, ~/src, ~/Developer})" >&2; return 1; }
+    arg="$found"
+  fi
+  REPLY="$(cd "$arg" 2>/dev/null && pwd)" || { echo "trio: no such directory: $arg" >&2; return 1; }
+}
+
+trio_remember() {   # projects you opened, newest first
+  local f="$(trio_cfg_dir)/recent" d="$1"
+  local -a keep
+  mkdir -p "${f:h}" 2>/dev/null || return 0
+  [[ -r "$f" ]] && keep=("${(@f)$(<"$f")}")
+  keep=("$d" "${(@)keep:#$d}")
+  print -rl -- "${(@)keep[1,30]}" > "$f"
+}
+
+trio_projects() {   # recent ones first, then every git repo under the repo folders; one per line
+  local f="$(trio_cfg_dir)/recent" base d
+  local -a out
+  if [[ -r "$f" ]]; then for d in "${(@f)$(<"$f")}"; do [[ -d "$d" ]] && out+=("$d"); done; fi
+  for base in ${(f)"$(trio_roots)"}; do
+    for d in "$base"/*(N/); do [[ -e "$d/.git" ]] && out+=("$d"); done
+  done
+  (( ${#out} )) && print -rl -- "${(@u)out}"
+}
+
+# trio_pick_project: a numbered list you can narrow by typing part of a name. Sets REPLY.
+trio_pick_project() {
+  local -a all show
+  local filter="" choice d i
+  all=("${(@f)$(trio_projects)}")
+  all=("${(@)all:#}")
+  (( ${#all} )) || { echo "trio: no projects found (looked for git repos in: ${(j:, :)${(f)"$(trio_roots)"}})" >&2; return 1; }
+  while true; do
+    show=()
+    for d in "${all[@]}"; do [[ -z "$filter" || "${d:t:l}" == *"${filter:l}"* ]] && show+=("$d"); done
+    if [[ -n "$filter" ]]; then
+      if (( ${#show} == 1 )); then REPLY="${show[1]}"; return 0; fi
+      if (( ${#show} == 0 )); then echo "  nothing matches '$filter'"; filter=""; continue; fi
+    fi
+    i=0
+    for d in "${(@)show[1,20]}"; do (( i++ )); printf '  %2d  %-28s %s\n' $i "${d:t}" "${d/#$HOME/~}"; done
+    (( ${#show} > 20 )) && echo "      ... $(( ${#show} - 20 )) more: type part of a name"
+    read "choice?project number, or part of its name (Enter cancels): " || return 1
+    [[ -z "$choice" ]] && return 1
+    if [[ "$choice" == <-> ]]; then
+      if (( choice >= 1 && choice <= ${#show} && choice <= 20 )); then REPLY="${show[choice]}"; return 0; fi
+      echo "  no project number $choice"
+    else
+      filter="$choice"
+    fi
+  done
+}
+
+# trio_agent_cmd <role> <own-worktree 0|1>: the command that starts that agent, or nothing
+trio_agent_cmd() {
+  local c=""
+  case "$1" in
+    claude) command -v claude >/dev/null && c="claude" ;;
+    grok)   command -v grok   >/dev/null && { c="grok";   (( $2 )) && c="grok -w"; } ;;
+    gemini) command -v gemini >/dev/null && { c="gemini"; (( $2 )) && c="gemini -w"; } ;;
+    codex)  command -v codex  >/dev/null && { c="codex";  (( $2 )) && c="codex --worktree"; } ;;
+    local)
+      c="$TRIO_LOCAL_CMD"
+      if [[ -z "$c" ]]; then
+        if command -v kai >/dev/null; then c="kai"
+        elif command -v lask >/dev/null && lask --available >/dev/null 2>&1; then c="lask -i"; fi
+      fi ;;
+  esac
+  print -r -- "$c"
+}
+
+trio_default_label() {
+  case "$1" in
+    claude) print -r -- 'CLAUDE · lead: specs, architecture, prod, final review' ;;
+    grok)   print -r -- 'GROK · builder / independent reviewer' ;;
+    gemini) print -r -- 'GEMINI · bulk reading / research' ;;
+    codex)  print -r -- 'CODEX · builder / independent reviewer' ;;
+    local)  print -r -- 'LOCAL · free local model' ;;
+    team)   print -r -- 'TEAM · type:  team "your task"   ·   trio project  picks a project   ·   trio help' ;;
+  esac
+}
+
+# trio_on_start <session> <dir>: start-up chores in their own window. TRIO_ON_START (your own script) wins;
+# otherwise a repo with a local model and a teacher CLI gets a background training run when one is due.
+trio_on_start() {
+  local auto_pane
+  if [[ -n "$TRIO_ON_START" ]]; then
+    auto_pane=$(tmux new-window -d -t "${1}:" -n auto -c "$2" -P -F '#{pane_id}')
+    tmux send-keys -t "$auto_pane" "$TRIO_ON_START" C-m
+  elif command -v trio-train >/dev/null && (cd "$2" && trio-train --auto-check) >/dev/null 2>&1; then
+    auto_pane=$(tmux new-window -d -t "${1}:" -n auto -c "$2" -P -F '#{pane_id}')
+    tmux send-keys -t "$auto_pane" "trio-train --auto" C-m
+  fi
+}
+
+# trio sessions, one per line: name<TAB>folder<TAB>clients attached<TAB>created (epoch)
+trio_sessions() {
+  local line n d a c l
+  # tmux turns tabs in -F output into underscores, so split on "|" and keep the folder last
+  for line in "${(@f)$(tmux list-sessions -F '#{session_name}|#{session_attached}|#{session_created}|#{@trio_layout}|#{@trio_dir}' 2>/dev/null)}"; do
+    [[ -n "$line" ]] || continue
+    n="${line%%|*}"; line="${line#*|}"; a="${line%%|*}"; line="${line#*|}"
+    c="${line%%|*}"; line="${line#*|}"; l="${line%%|*}"; d="${line#*|}"
+    [[ -n "$l" || "$n" == ai-* ]] || continue
+    [[ -n "$d" ]] || d="$(tmux display-message -p -t "=${n}:" '#{pane_current_path}' 2>/dev/null)"
+    print -r -- "$n	$d	$a	$c"
+  done
+}
+
+trio_age() {   # seconds -> "5m", "3h", "2d"
+  local s=$1
+  if (( s < 3600 )); then print -r -- "$(( s / 60 ))m"
+  elif (( s < 86400 )); then print -r -- "$(( s / 3600 ))h"
+  else print -r -- "$(( s / 86400 ))d"; fi
+}
+
+trio_list_sessions() {   # prints a numbered table, fills the array `names`
+  local line n d a c i=0 now=$(date +%s) here=""
+  [[ -n "$TMUX" ]] && here="$(tmux display-message -p '#{session_name}' 2>/dev/null)"
+  names=()
+  for line in "${(@f)$(trio_sessions)}"; do
+    [[ -n "$line" ]] || continue
+    n="${line%%	*}"; line="${line#*	}"; d="${line%%	*}"; line="${line#*	}"; a="${line%%	*}"; c="${line#*	}"
+    (( i++ )); names+=("$n")
+    printf '  %2d  %-24s %-34s %s%s\n' $i "${n#ai-}" "${d/#$HOME/~}" "open $(trio_age $(( now - c )))" \
+      "$([[ "$n" == "$here" ]] && print -n ' · this one' || { (( a )) && print -n ' · on screen'; })"
+  done
+  return 0
+}
+
+# trio project [name]: move this session (all agents and the team strip) to a project
+trio_project() {
+  local session dir cur plain wt=0 line pane role c new n confirm=1
+  [[ "$1" == "-y" ]] && { confirm=0; shift; }
+  if [[ -z "$TMUX" ]]; then          # not inside a session: this is just "open that project"
+    if [[ -n "$1" ]]; then exec "$0" "$1"; fi
+    trio_pick_project || exit 0
+    exec "$0" "$REPLY"
+  fi
+  session="$(tmux display-message -p '#{session_name}')"
+  [[ -n "$(tmux show-options -qv -t "=${session}:" @trio_layout 2>/dev/null)" ]] \
+    || { echo "trio project: this is not a trio session" >&2; return 1; }
+  if [[ -n "$1" ]]; then trio_resolve "$1" || return 1; else trio_pick_project || return 0; fi
+  dir="$REPLY"
+  cur="$(tmux show-options -qv -t "=${session}:" @trio_dir 2>/dev/null)"
+  [[ "$dir" == "$cur" ]] && { echo "already in ${dir/#$HOME/~}"; return 0; }
+  plain="$(tmux show-options -qv -t "=${session}:" @trio_plain 2>/dev/null)"
+  if (( confirm )) && [[ "$plain" != 1 && -t 0 ]]; then
+    read -q "?Move this session from ${cur:t} to ${dir:t}? The agents restart there, so their current conversations end. [y/N] " || { echo; return 0; }
+    echo
+  fi
+  [[ "$(tmux show-options -qv -t "=${session}:" @trio_wt 2>/dev/null)" == 1 ]] \
+    && git -C "$dir" rev-parse --is-inside-work-tree >/dev/null 2>&1 && wt=1
+
+  # a live view standing in for an agent goes back first
+  for line in "${(@f)$(tmux list-panes -t "=${session}:agents" -F '#{pane_id} #{@live}')}"; do
+    [[ "${line#* }" == 1 ]] && tmux send-keys -t "${line%% *}" Enter
+  done
+  sleep 0.6
+  for line in "${(@f)$(tmux list-panes -t "=${session}:agents" -F '#{pane_id} #{@role}')}"; do
+    pane="${line%% *}"; role="${line#* }"
+    [[ -z "$role" || "$role" == team ]] && continue
+    tmux respawn-pane -k -c "$dir" -t "$pane"
+    tmux set-option -p -t "$pane" @label "$(trio_default_label "$role")"
+    tmux set-option -p -u -t "$pane" @label0 2>/dev/null
+    c="$(trio_agent_cmd "$role" $wt)"
+    [[ -n "$c" ]] && tmux send-keys -t "$pane" "$c" C-m
+  done
+
+  new="ai-$(print -r -- "${dir:t}" | tr -c 'A-Za-z0-9_-' '-' | sed 's/-*$//')"
+  if [[ "$new" != "$session" ]]; then
+    if tmux has-session -t "=$new" 2>/dev/null; then
+      n=2; while tmux has-session -t "=${new}-$n" 2>/dev/null; do (( n++ )); done
+      new="${new}-$n"
+    fi
+    tmux rename-session -t "=${session}:" "$new" && session="$new"
+  fi
+  tmux set-option -t "${session}" @trio_dir "$dir"
+  tmux set-option -t "${session}" @trio_plain 0
+  local layout_exe="${0:A:h}/trio-layout"; [[ -x "$layout_exe" ]] || layout_exe="$(command -v trio-layout)"
+  [[ -n "$layout_exe" ]] && "$layout_exe" apply -q -t "$session"      # its resize hooks carry the session name
+  tmux kill-window -t "=${session}:auto" 2>/dev/null
+  trio_on_start "$session" "$dir"
+  trio_remember "$dir"
+  # this command runs in the team strip, so the strip follows by typing the cd for you
+  tmux send-keys -t "$TMUX_PANE" "cd ${(q)dir} && clear && trio welcome" C-m
+}
+
+trio_resume() {
+  local -a names
+  local choice
+  trio_list_sessions
+  (( ${#names} )) || { echo "no trio sessions are running. Start one with: trio"; return 0; }
+  if [[ -n "$1" ]]; then choice="$1"
+  else read "choice?session number or name (Enter cancels): " || return 0; fi
+  [[ -z "$choice" ]] && return 0
+  local target=""
+  if [[ "$choice" == <-> ]] && (( choice >= 1 && choice <= ${#names} )); then target="${names[choice]}"
+  else
+    local n; for n in "${names[@]}"; do [[ "$n" == "$choice" || "${n#ai-}" == "$choice" ]] && target="$n"; done
+    [[ -n "$target" ]] || for n in "${names[@]}"; do [[ "${n#ai-}" == "$choice"* ]] && { target="$n"; break; }; done
+  fi
+  [[ -n "$target" ]] || { echo "trio: no session '$choice'" >&2; return 1; }
+  if [[ -n "$TMUX" ]]; then tmux switch-client -t "=$target"; else tmux attach-session -t "=$target"; fi
+}
+
+trio_close() {
+  local -a names targets
+  local choice n here=""
+  [[ -n "$TMUX" ]] && here="$(tmux display-message -p '#{session_name}' 2>/dev/null)"
+  if [[ "$1" == "--all" ]]; then
+    trio_list_sessions
+    (( ${#names} )) || { echo "no trio sessions are running"; return 0; }
+    targets=("${names[@]}")
+  elif [[ -n "$1" ]]; then
+    trio_list_sessions >/dev/null
+    for n in "${names[@]}"; do [[ "$n" == "$1" || "${n#ai-}" == "$1" ]] && targets=("$n"); done
+    [[ "$1" == <-> ]] && (( $1 >= 1 && $1 <= ${#names} )) && targets=("${names[$1]}")
+    (( ${#targets} )) || { echo "trio: no session '$1' (see: trio resume)" >&2; return 1; }
+  elif [[ -n "$here" ]]; then
+    targets=("$here")
+  else
+    trio_list_sessions
+    (( ${#names} )) || { echo "no trio sessions are running"; return 0; }
+    read "choice?close which session? number, name, or 'all' (Enter cancels): " || return 0
+    [[ -z "$choice" ]] && return 0
+    if [[ "$choice" == all ]]; then targets=("${names[@]}")
+    elif [[ "$choice" == <-> ]] && (( choice >= 1 && choice <= ${#names} )); then targets=("${names[choice]}")
+    else for n in "${names[@]}"; do [[ "$n" == "$choice" || "${n#ai-}" == "$choice" ]] && targets=("$n"); done; fi
+    (( ${#targets} )) || { echo "trio: no session '$choice'" >&2; return 1; }
+  fi
+  if [[ -t 0 ]]; then
+    read -q "?Close ${(j:, :)${targets[@]#ai-}}? This ends the agents running there. [y/N] " || { echo; return 0; }
+    echo
+  fi
+  for n in "${targets[@]}"; do [[ "$n" != "$here" ]] && tmux kill-session -t "=$n" && echo "closed ${n#ai-}"; done
+  for n in "${targets[@]}"; do [[ "$n" == "$here" ]] && tmux kill-session -t "=$n"; done
+  return 0
+}
+
+trio_welcome() {
+  local session="" dir="$PWD" plain="" others=0 line
+  if [[ -n "$TMUX" ]]; then
+    session="$(tmux display-message -p '#{session_name}' 2>/dev/null)"
+    plain="$(tmux show-options -qv -t "=${session}:" @trio_plain 2>/dev/null)"
+  fi
+  for line in "${(@f)$(trio_sessions)}"; do [[ -n "$line" && "${line%%	*}" != "$session" ]] && (( others++ )); done
+  if [[ "$plain" == 1 ]]; then
+    echo "trio · plain session in ${dir/#$HOME/~} (no project yet)"
+    echo "  trio project         pick a project: every agent moves there"
+  else
+    echo "trio · ${dir:t}  (${dir/#$HOME/~})"
+    echo "  trio project         switch this session to another project"
+  fi
+  echo "  team \"task\"          hand one task to the team          trio help   every command"
+  (( others )) && echo "  $others other session(s) running:  trio resume  to switch  ·  trio close  to end one"
+  return 0
+}
+
 trio_help() {
   cat <<'EOF'
 trio — several AI agents side by side, working as a team
 
 START
-  trio                      open the repo you are in (else the one used last)
-  trio <name>               open a repo by name, e.g.  trio my-app
+  trio                      a new session right where you are (a plain one outside a repo)
+  trio <name>               open a project by name, e.g.  trio my-app
+  trio project              inside a session: pick a project, every agent moves there
+  trio resume               list running sessions and go back to one
+  trio close                end this session (or: trio close <name> · trio close --all)
   trio -w                   give the other agents their own git worktrees (use when they will edit)
   trio --fresh              close this folder's session and start a new one
-  trio --new                a second session for a folder that is already open
+  trio --new <name>         a second session for a project that is already open
   trio setup | trio doctor  one-time setup · check what is installed
 
 IN THE TEAM STRIP (bottom pane)
@@ -127,11 +419,15 @@ $body
   echo "Claude Code and Gemini: type /trio. Grok reads the Claude command file too. Codex: /prompts:trio (if your version supports custom prompts). Restart an agent to pick it up."
 }
 
-# subcommands: trio help | setup | doctor | train | mcp | layout | swap | save | live
+# subcommands: trio help | project | resume | close | setup | doctor | train | mcp | layout | swap | save | live
 case "$1" in
   help)
     if [[ "$2" == "--install-commands" ]]; then trio_install_commands; else trio_help; fi
     exit 0 ;;
+  project|open)    shift; trio_project "$@"; exit $? ;;
+  resume|sessions) shift; trio_resume "$@"; exit $? ;;
+  close)           shift; trio_close "$@"; exit $? ;;
+  welcome)         trio_welcome; exit 0 ;;
   live)
     shift
     exe="${0:A:h}/trio-live"; [[ -x "$exe" ]] || exe="$(command -v trio-live)"
@@ -162,40 +458,30 @@ while [[ "$1" == -* ]]; do
     -w) worktree=1 ;;
     --fresh) fresh=1 ;;
     -n|--new) another=1 ;;
-    -h|--help) trio_help; echo; echo "Options and settings in full:"; sed -n '2,33p' "$0" | sed 's/^# \{0,1\}//'; exit 0 ;;
+    -h|--help) trio_help; echo; echo "Options and settings in full:"; sed -n '2,37p' "$0" | sed 's/^# \{0,1\}//'; exit 0 ;;
     *) echo "trio: unknown option $1" >&2; exit 2 ;;
   esac
   shift
 done
 
-# Which folder?  trio            -> the repo you are standing in, else the folder you used last time
-#                trio my-repo     -> a folder of that name (or starting with it) under $TRIO_REPOS
+# Which folder?  trio            -> a new session right where you are; pick a project later with `trio project`
+#                trio my-repo    -> a folder of that name (or starting with it) under $TRIO_REPOS
 #                trio ~/x/y      -> that path
-last_file="${XDG_CONFIG_HOME:-$HOME/.config}/trio/last"
-arg="$1"
-if [[ -z "$arg" ]]; then
-  if git rev-parse --is-inside-work-tree >/dev/null 2>&1; then arg="$PWD"
-  elif [[ -r "$last_file" && -d "$(<"$last_file")" ]]; then arg="$(<"$last_file")"
-  else arg="$PWD"; fi
-elif [[ ! -d "$arg" ]]; then
-  found=""
-  for base in ${(s.:.)${TRIO_REPOS:-$HOME/Documents/GitHub:$HOME/code:$HOME/src:$HOME/Developer}}; do
-    base="${base/#\~/$HOME}"
-    [[ -d "$base" ]] || continue
-    if [[ -d "$base/$arg" ]]; then found="$base/$arg"; break; fi
-    matches=("$base"/(#i)${arg}*(N/))
-    if (( ${#matches} == 1 )); then found="${matches[1]}"; break
-    elif (( ${#matches} > 1 )); then
-      echo "trio: '$arg' matches several folders in $base:" >&2
-      printf '  %s\n' "${matches[@]:t}" >&2; exit 1
-    fi
-  done
-  [[ -n "$found" ]] || { echo "trio: no folder called '$arg' (looked in ${TRIO_REPOS:-~/Documents/GitHub, ~/code, ~/src, ~/Developer})" >&2; exit 1; }
-  arg="$found"
+plain=0
+if [[ -z "$1" ]]; then
+  dir="$(pwd)"
+  another=1                                   # like starting a new chat: never lands in a session already running
+  if git -C "$dir" rev-parse --is-inside-work-tree >/dev/null 2>&1; then
+    name="ai-$(basename "$dir" | tr -c 'A-Za-z0-9_-' '-' | sed 's/-*$//')"
+  else
+    plain=1; name="ai-plain"
+  fi
+else
+  trio_resolve "$1" || exit 1
+  dir="$REPLY"
+  name="ai-$(basename "$dir" | tr -c 'A-Za-z0-9_-' '-' | sed 's/-*$//')"
 fi
-dir="$(cd "$arg" 2>/dev/null && pwd)" || { echo "trio: no such directory: $arg" >&2; exit 1; }
-mkdir -p "${last_file:h}" && print -r -- "$dir" > "$last_file"
-name="ai-$(basename "$dir" | tr -c 'A-Za-z0-9_-' '-' | sed 's/-*$//')"
+(( plain )) || trio_remember "$dir"
 
 have_codex=0; command -v codex >/dev/null && have_codex=1
 layout_id="$LAYOUT"; (( have_codex )) && layout_id="${LAYOUT}c"
@@ -208,7 +494,7 @@ attach() {
 if (( another )) && tmux has-session -t "=$name" 2>/dev/null; then
   n=2; while tmux has-session -t "=${name}-$n" 2>/dev/null; do (( n++ )); done
   name="${name}-$n"
-  (( worktree )) || echo "trio: note: this session shares the folder with the one already open; use -w if both will edit files" >&2
+  (( worktree || plain )) || echo "trio: note: this session shares the folder with one already open; use -w if both will edit files" >&2
 fi
 
 if tmux has-session -t "=$name" 2>/dev/null; then
@@ -264,6 +550,9 @@ fi
 
 tmux set-option -t "$name" mouse on
 tmux set-option -t "$name" @trio_layout "$layout_id"
+tmux set-option -t "$name" @trio_dir "$dir"
+tmux set-option -t "$name" @trio_plain "$plain"
+tmux set-option -t "$name" @trio_wt "$(( ${#wt} > 0 ))"
 tmux set-option -t "$name" history-limit 20000
 tmux set-option -w -t "${name}:agents" pane-border-status top
 tmux set-option -w -t "${name}:agents" pane-border-format ' #{@label} '
@@ -275,7 +564,7 @@ tmux set-option -p -t "$grok_pane"   @label 'GROK · builder / independent revie
 tmux set-option -p -t "$gemini_pane" @label 'GEMINI · bulk reading / research'
 (( have_codex )) && tmux set-option -p -t "$codex_pane" @label 'CODEX · builder / independent reviewer'
 tmux set-option -p -t "$kai_pane"    @label 'LOCAL · free local model'
-tmux set-option -p -t "$team_pane"   @label 'TEAM · type:  team "your task"   ·   trio help  shows every command'
+tmux set-option -p -t "$team_pane"   @label "$(trio_default_label team)"
 
 # roles let `trio layout` find the panes; it then applies the saved (or built-in) arrangement and keeps
 # the proportions when the terminal is resized or re-attached
@@ -300,15 +589,9 @@ command -v gemini >/dev/null && tmux send-keys -t "$gemini_pane" "gemini$wt" C-m
 (( have_codex )) && tmux send-keys -t "$codex_pane" "codex${wt:+ --worktree}" C-m
 [[ -n "$local_cmd" ]] && tmux send-keys -t "$kai_pane" "$local_cmd" C-m
 
-# optional start-up chores, out of the way in their own window. TRIO_ON_START (your own script) wins;
-# otherwise a repo with a local model and a teacher CLI gets a background training run when one is due.
-if [[ -n "$TRIO_ON_START" ]]; then
-  auto_pane=$(tmux new-window -d -t "${name}:" -n auto -c "$dir" -P -F '#{pane_id}')
-  tmux send-keys -t "$auto_pane" "$TRIO_ON_START" C-m
-elif command -v trio-train >/dev/null && (cd "$dir" && trio-train --auto-check) >/dev/null 2>&1; then
-  auto_pane=$(tmux new-window -d -t "${name}:" -n auto -c "$dir" -P -F '#{pane_id}')
-  tmux send-keys -t "$auto_pane" "trio-train --auto" C-m
-fi
+# start-up chores are for projects; a plain session has nothing to train on yet
+(( plain )) || trio_on_start "$name" "$dir"
+command -v trio >/dev/null && tmux send-keys -t "$team_pane" "clear; trio welcome" C-m
 
 tmux select-pane -t "$team_pane"
 attach

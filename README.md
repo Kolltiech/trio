@@ -16,8 +16,27 @@ trio
 ```
 
 `trio setup` checks what you have, asks at most four short questions (Enter accepts each default)
-and writes the settings file. `trio` opens one tmux window for the repo you are standing in. Setup is
-optional: `trio` works with nothing configured.
+and writes the settings file. Setup is optional: `trio` works with nothing configured.
+
+### Sessions and projects
+
+`trio` always starts a new session, right where you are, the way opening a new chat does. Inside a repo
+that is the project's session; anywhere else it is a plain session with no project yet.
+
+```sh
+trio                 # a new session here
+trio project         # inside a session: pick a project from a list, every agent moves there
+trio project my-app  # ...or name it
+trio my-app          # open a project directly (re-joins its session if one is running)
+trio resume          # running sessions: pick one to go back to
+trio close           # end this session   ·   trio close <name>   ·   trio close --all
+```
+
+The project list shows the ones you used most recently first, then every git repo under `TRIO_REPOS`;
+type part of a name to narrow it. Moving a session to another project restarts the agents in that folder
+(their conversations end; a plain session moves without asking, a project session asks first). Sessions
+keep running when you close the terminal or press `Ctrl-b d`, so `trio resume` brings one back and
+`trio close` ends the ones you are done with.
 
 Needs macOS or Linux, `python3` (3.9+), `zsh`, `git`, [tmux](https://github.com/tmux/tmux) and at
 least one of the `claude`, `grok`, `gemini` and `codex` CLIs. [Ollama](https://ollama.com) is optional and adds

@@ -24,4 +24,12 @@ trio_load_config
 if [[ $# -eq 0 || "$1" == "-h" || "$1" == "--help" ]]; then sed -n '2,6p' "$0" | sed 's/^# \{0,1\}//'; exit 0; fi
 args=(--approval-mode plan --skip-trust -o text)
 [[ -n "$GASK_MODEL" ]] && args+=(-m "$GASK_MODEL")
+# inside a trio session, show this call in the Gemini pane (see trio-live); otherwise run it directly
+live=""; [[ -n "$TMUX_PANE" ]] && command -v trio-live >/dev/null && live="$(trio-live start gemini $$ "$*" 2>/dev/null)"
+if [[ -n "$live" ]]; then
+  gemini "${args[@]}" -p "$*" 2> >(tee -a "$live" >&2) | tee -a "$live"
+  rc=${pipestatus[1]}
+  trio-live end gemini $$ $rc
+  exit $rc
+fi
 exec gemini "${args[@]}" -p "$*"

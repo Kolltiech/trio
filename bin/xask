@@ -25,12 +25,23 @@ if [[ $# -eq 0 || "$1" == "-h" || "$1" == "--help" ]]; then sed -n '2,6p' "$0" |
 args=(--permission-mode plan --output-format plain)
 [[ -n "$XASK_MODEL" ]] && args+=(-m "$XASK_MODEL")
 prompt="$*"
+# inside a trio session, show this call in the Grok pane (see trio-live)
+live=""; [[ -n "$TMUX_PANE" ]] && command -v trio-live >/dev/null && live="$(trio-live start grok $$ "$prompt" 2>/dev/null)"
+run_grok() {
+  if [[ -n "$live" ]]; then
+    grok "$@" 2> >(tee -a "$live" >&2) | tee -a "$live"
+    local rc=${pipestatus[1]}
+    trio-live end grok $$ $rc
+    return $rc
+  fi
+  grok "$@"
+}
 if [[ ! -t 0 ]]; then
   # piped input can exceed the argv limit, so hand the whole prompt over as a file
   tmp="$(mktemp -t xask)" || exit 1
   trap 'rm -f "$tmp"' EXIT
   { print -r -- "$prompt"; print; cat; } > "$tmp"
-  grok "${args[@]}" --prompt-file "$tmp"
+  run_grok "${args[@]}" --prompt-file "$tmp"
 else
-  grok "${args[@]}" -p "$prompt"
+  run_grok "${args[@]}" -p "$prompt"
 fi

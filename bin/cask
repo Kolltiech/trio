@@ -28,7 +28,17 @@ out="$(mktemp "${TMPDIR:-/tmp}/cask.XXXXXX")" || exit 1
 trap 'rm -f "$out" "$out.err"' EXIT
 args+=(-o "$out" -)
 # the prompt (and any piped input) goes in on stdin, never on the command line
-{ print -r -- "$*"; if [[ ! -t 0 ]]; then print; cat; fi; } | codex "${args[@]}" >/dev/null 2>"$out.err"
-rc=$?
+# inside a trio session, show this call in the Codex pane (see trio-live)
+live=""; [[ -n "$TMUX_PANE" ]] && command -v trio-live >/dev/null && live="$(trio-live start codex $$ "$*" 2>/dev/null)"
+if [[ -n "$live" ]]; then
+  { print -r -- "$*"; if [[ ! -t 0 ]]; then print; cat; fi; } | codex "${args[@]}" >/dev/null 2> >(tee -a "$live" >"$out.err")
+  rc=$?
+  [[ -s "$out" ]] && { print; cat "$out"; } >> "$live"
+  live_rc=$rc; [[ -s "$out" ]] || live_rc=1
+  trio-live end codex $$ $live_rc
+else
+  { print -r -- "$*"; if [[ ! -t 0 ]]; then print; cat; fi; } | codex "${args[@]}" >/dev/null 2>"$out.err"
+  rc=$?
+fi
 if [[ -s "$out" ]]; then cat "$out"; else tail -c 600 "$out.err" >&2; rm -f "$out.err"; exit $(( rc ? rc : 1 )); fi
 rm -f "$out.err"

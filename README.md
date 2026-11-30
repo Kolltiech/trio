@@ -146,6 +146,21 @@ environment turns it off; an environment value of 1 cannot turn it on (the confi
 used instead and the built-in run does not start. A manual `trio train` always works and prints the same
 one-line notice about what is sent.
 
+## See what the other agents are doing
+
+The agent panes are interactive: you can type to Grok, Gemini, Codex or the local model directly. But most
+work reaches them in the background, when the lead agent (or `team`) calls `gask`, `xask`, `cask` or `lask`.
+Inside a trio session those calls are shown where they belong:
+
+- the pane's title changes to `GROK · ▶ working: review this diff…`, then `GROK · last: ✓ review this diff… (48s)`
+- unless you are typing in that pane, it switches to a live view of the call: who asked, the question, the
+  output as it arrives, and how long it took. The interactive agent keeps running and returns a few seconds
+  after the call ends. Press Enter in the live view, or run `trio live`, to bring it back at once.
+
+The lead's own pane is never taken over. `TRIO_LIVE=0` keeps the titles but never switches a pane;
+`TRIO_LIVE=off` turns it off; `TRIO_LIVE_LINGER=6` sets how long a result stays up. The call logs are plain
+files under `~/.local/state/trio/live/` (they contain the prompts and answers).
+
 ## Arrange the panes your way
 
 Type these in the TEAM strip at the bottom:

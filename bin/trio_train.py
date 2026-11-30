@@ -246,7 +246,7 @@ class Teachers:
         prompt = clean
         self.calls += 1
         with tempfile.TemporaryDirectory(prefix="trio_teach_") as empty:   # teachers see only what we send
-            return tc.oneshot(name, prompt, empty, self.timeout)
+            return tc.oneshot(name, prompt, empty, self.timeout, live_title="training: teacher call")
 
 
 # ---------- logging -------------------------------------------------------------------------------
@@ -315,7 +315,8 @@ def run_train(root, tasks, teachers, log, dry_run, save_lessons=True):
     scores = {t: [] for t in teachers.names}
     proposals = []
     for i, task in enumerate(tasks):
-        text, err = tc.local_chat([{"role": "system", "content": sysmsg}, {"role": "user", "content": task}])
+        text, err = tc.local_chat([{"role": "system", "content": sysmsg}, {"role": "user", "content": task}],
+                                  live_title=f"training task {i + 1} of {len(tasks)}")
         if not text:
             log.write("attempt", i=i, ok=False, error=err)
             note(f"  task {i + 1}: local model failed ({err})")

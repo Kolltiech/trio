@@ -1,0 +1,328 @@
+#!/usr/bin/env python3
+"""trio-live: show background (headless) agent calls in that agent's pane.
+
+When one agent asks another through gask / xask / cask / lask / team, the call runs in the background
+and the other agent's pane would otherwise sit idle. Inside a trio session this script makes the call
+visible: the pane's title shows what it is working on, and unless you are typing in that pane it
+switches to a live view of the call (who asked, the question, the output, how long it took). The
+interactive agent keeps running out of sight and comes back when the call ends; press Enter in the
+live view to bring it back at once.
+
+  trio-live start <agent> <pid> <title>   called by the helpers (pid = the calling script, so a call whose
+                                          caller died is noticed); prints the log file to append output to
+  trio-live end <agent> <pid> <exit>      called by the helpers when the call finishes
+  trio-live reset                   bring every interactive agent back now
+  TRIO_LIVE=0                       titles only, never switch a pane (TRIO_LIVE=off: nothing at all)
+  TRIO_LIVE_LINGER=6                seconds the result stays on screen before the agent returns
+
+Logs are plain files under ${XDG_STATE_HOME:-~/.local/state}/trio/live/ (they hold the prompts and
+answers; readable only by you).
+"""
+import os
+import re
+import select
+import shlex
+import subprocess
+import sys
+import time
+
+AGENTS = ("claude", "grok", "codex", "gemini", "local")
+SWITCHABLE = ("grok", "codex", "gemini", "local")     # the lead's pane is never taken over
+WINDOW = "agents"
+
+
+def tmux(*args):
+    cmd = shlex.split(os.environ.get("TRIO_TMUX", "tmux")) + list(args)
+    try:
+        out = subprocess.run(cmd, capture_output=True, text=True, timeout=10)
+    except (OSError, subprocess.TimeoutExpired):
+        return ""
+    return out.stdout.rstrip("\n") if out.returncode == 0 else ""
+
+
+def state_dir(session):
+    base = os.environ.get("XDG_STATE_HOME") or os.path.join(os.path.expanduser("~"), ".local", "state")
+    safe = re.sub(r"[^A-Za-z0-9_.-]", "_", session) or "session"
+    path = os.path.join(base, "trio", "live", safe)
+    os.makedirs(path, mode=0o700, exist_ok=True)
+    return path
+
+
+def mode():
+    v = os.environ.get("TRIO_LIVE", "").strip().lower()
+    if v in ("off", "none", "disabled"):
+        return "off"
+    if v in ("0", "no", "false", "titles"):
+        return "titles"
+    return "full"
+
+
+def clean(text, limit=60):
+    text = re.sub(r"\s+", " ", text or "").replace("#", "").strip()
+    return text if len(text) <= limit else text[: limit - 1] + "…"
+
+
+def session_of(pane):
+    return tmux("display-message", "-p", "-t", pane, "#{session_name}") if pane else ""
+
+
+def panes(session):
+    fmt = "#{pane_id}\t#{@role}\t#{@label}\t#{pane_active}\t#{@live}\t#{@label0}"
+    rows = []
+    for line in tmux("list-panes", "-t", f"={session}:{WINDOW}", "-F", fmt).splitlines():
+        parts = line.split("\t")
+        if len(parts) != 6:
+            continue
+        pid, role, label, active, live, label0 = parts
+        role = role.strip().lower()
+        if not role and label.strip():
+            first = label.strip().split(" ")[0].lower()
+            role = first if first in AGENTS + ("team",) else ""
+        rows.append({"id": pid, "role": role, "label": label, "active": active == "1",
+                     "live": live == "1", "label0": label0})
+    return rows
+
+
+def find(session, agent):
+    return next((p for p in panes(session) if p["role"] == agent), None)
+
+
+def tokens(d, agent):
+    """Calls in flight for this agent; entries whose caller has died are dropped."""
+    tdir = os.path.join(d, agent + ".d")
+    alive = []
+    try:
+        names = os.listdir(tdir)
+    except OSError:
+        return alive
+    for name in names:
+        try:
+            os.kill(int(name), 0)
+            alive.append(name)
+        except (ValueError, ProcessLookupError):
+            try:
+                os.unlink(os.path.join(tdir, name))
+            except OSError:
+                pass
+        except PermissionError:
+            alive.append(name)
+    return alive
+
+
+def set_label(pane, text, keep_original=None):
+    if keep_original is not None:
+        tmux("set-option", "-p", "-t", pane, "@label0", keep_original)
+    tmux("set-option", "-p", "-t", pane, "@label", text)
+
+
+def base_label(p, agent):
+    return p["label0"] or p["label"] or agent.upper()
+
+
+def start(agent, pid, title):
+    if mode() == "off" or agent not in AGENTS:
+        return 0
+    me = os.environ.get("TMUX_PANE", "")
+    session = session_of(me)
+    if not session:
+        return 0
+    target = find(session, agent)
+    if not target:
+        return 0
+    d = state_dir(session)
+    log = os.path.join(d, agent + ".log")
+    tdir = os.path.join(d, agent + ".d")
+    os.makedirs(tdir, mode=0o700, exist_ok=True)
+    fresh = not tokens(d, agent)
+    title = clean(title)
+    caller = next((p["role"] for p in panes(session) if p["id"] == me), "") or "another pane"
+    with open(os.open(log, os.O_WRONLY | os.O_CREAT | (os.O_TRUNC if fresh else os.O_APPEND), 0o600), "a") as f:
+        f.write(f"\n\033[1m▶ {time.strftime('%H:%M:%S')}  {title}\033[0m\n\033[2m  asked from the {caller} pane · running in the background\033[0m\n\n")
+    with open(os.path.join(tdir, str(pid)), "w") as f:
+        f.write(title)
+    base = base_label(target, agent)
+    head = base.split(" · ")[0]
+    set_label(target["id"], f"{head} · ▶ working: {title}", keep_original=None if target["label0"] else base)
+    if (mode() == "full" and agent in SWITCHABLE and not target["live"] and not target["active"]
+            and target["id"] != me):
+        cmd = " ".join(shlex.quote(x) for x in (sys.executable, os.path.realpath(sys.argv[0]), "view",
+                                               session, agent, target["id"]))
+        envs = []
+        for key in ("TRIO_TMUX", "XDG_STATE_HOME", "TRIO_LIVE_LINGER"):
+            if os.environ.get(key):
+                envs += ["-e", f"{key}={os.environ[key]}"]
+        viewer = tmux("new-window", "-d", "-t", f"={session}:", "-n", f"live-{agent}", *envs,
+                      "-P", "-F", "#{pane_id}", cmd)
+        if viewer:
+            tmux("set-option", "-p", "-t", viewer, "@role", agent)
+            tmux("set-option", "-p", "-t", viewer, "@live", "1")
+            tmux("set-option", "-p", "-t", viewer, "@label0", base)
+            tmux("set-option", "-p", "-t", viewer, "@label", f"{head} · ▶ working: {title}")
+            tmux("swap-pane", "-d", "-s", viewer, "-t", target["id"])
+    print(log)
+    return 0
+
+
+def end(agent, pid, rc):
+    if mode() == "off" or agent not in AGENTS:
+        return 0
+    session = session_of(os.environ.get("TMUX_PANE", ""))
+    if not session:
+        return 0
+    d = state_dir(session)
+    token = os.path.join(d, agent + ".d", str(pid))
+    title, took = "", 0
+    try:
+        took = int(time.time() - os.stat(token).st_mtime)
+        with open(token) as f:
+            title = f.read().strip()
+        os.unlink(token)
+    except OSError:
+        return 0
+    ok = str(rc) == "0"
+    mark = "✓" if ok else "✗"
+    try:
+        with open(os.path.join(d, agent + ".log"), "a") as f:
+            colour = "32" if ok else "31"
+            f.write(f"\n\033[{colour}m{mark} {'done' if ok else 'failed (exit ' + str(rc) + ')'} in {took}s\033[0m\n")
+    except OSError:
+        pass
+    with open(os.path.join(d, agent + ".last"), "w") as f:
+        f.write(f"{mark} {title} ({took}s)")
+    target = find(session, agent)
+    if target and not target["live"] and not tokens(d, agent):
+        base = base_label(target, agent)
+        set_label(target["id"], f"{base.split(' · ')[0]} · last: {mark} {title} ({took}s)")
+    return 0
+
+
+def restore(session, agent, parked, viewer):
+    """Put the interactive agent back where the live view is."""
+    d = state_dir(session)
+    last = ""
+    try:
+        with open(os.path.join(d, agent + ".last")) as f:
+            last = f.read().strip()
+    except OSError:
+        pass
+    alive = tmux("display-message", "-p", "-t", parked, "#{pane_id}") == parked
+    if alive:
+        base = tmux("display-message", "-p", "-t", viewer, "#{@label0}") or agent.upper()
+        tmux("swap-pane", "-d", "-s", parked, "-t", viewer)
+        running = tokens(d, agent)
+        if running:
+            label = f"{base.split(' · ')[0]} · ▶ working in the background"
+        else:
+            label = f"{base.split(' · ')[0]} · last: {last}" if last else base
+        tmux("set-option", "-p", "-t", parked, "@label", label)
+        tmux("set-option", "-p", "-t", parked, "@label0", base)
+    return alive
+
+
+def view(session, agent, parked):
+    me = os.environ.get("TMUX_PANE", "")
+    d = state_dir(session)
+    log = os.path.join(d, agent + ".log")
+    try:
+        linger = max(0.0, float(os.environ.get("TRIO_LIVE_LINGER", "6")))
+    except ValueError:
+        linger = 6.0
+    out = sys.stdout
+    out.write(f"\033[2mlive view: background calls to {agent}\n"
+              f"your interactive {agent} returns when this ends (Enter: now)\033[0m\n")
+    out.flush()
+    fd = sys.stdin.fileno()
+    saved = None
+    try:
+        import termios
+        import tty
+        saved = termios.tcgetattr(fd)
+        tty.setcbreak(fd)
+    except Exception:
+        saved = None
+    pos, idle_since, started = 0, None, time.time()
+    try:
+        while True:
+            try:
+                size = os.path.getsize(log)
+                if size < pos:
+                    pos = 0
+                if size > pos:
+                    with open(log, "r", errors="replace") as f:
+                        f.seek(pos)
+                        chunk = f.read()
+                        pos = f.tell()
+                    out.write(chunk)
+                    out.flush()
+            except OSError:
+                pass
+            if tokens(d, agent):
+                idle_since = None
+            elif time.time() - started > 1.0:
+                idle_since = idle_since or time.time()
+                if time.time() - idle_since >= linger:
+                    break
+            try:
+                ready, _, _ = select.select([fd], [], [], 0.3)
+            except (OSError, ValueError):
+                ready = []
+                time.sleep(0.3)
+            if ready:
+                try:
+                    key = os.read(fd, 32)
+                except OSError:
+                    key = b""
+                if not key or key[:1] in (b"\r", b"\n", b"q", b"i", b" "):
+                    break
+    except KeyboardInterrupt:
+        pass
+    finally:
+        if saved is not None:
+            try:
+                import termios
+                termios.tcsetattr(fd, termios.TCSADRAIN, saved)
+            except Exception:
+                pass
+        restore(session, agent, parked, me)
+    return 0
+
+
+def reset():
+    session = session_of(os.environ.get("TMUX_PANE", "")) or tmux("display-message", "-p", "#{session_name}")
+    if not session:
+        print("trio live: run this inside a trio session", file=sys.stderr)
+        return 1
+    count = 0
+    for p in panes(session):
+        if p["live"]:
+            tmux("send-keys", "-t", p["id"], "Enter")     # the view restores its agent and exits
+            count += 1
+    print(f"brought back {count} agent pane(s)" if count else "nothing to bring back")
+    return 0
+
+
+def main(argv):
+    if not argv or argv[0] in ("-h", "--help"):
+        print(__doc__.strip())
+        return 0
+    cmd = argv[0]
+    try:
+        if cmd == "start" and len(argv) >= 3 and argv[2].isdigit():
+            return start(argv[1].lower(), int(argv[2]), " ".join(argv[3:]))
+        if cmd == "end" and len(argv) >= 3 and argv[2].isdigit():
+            return end(argv[1].lower(), int(argv[2]), argv[3] if len(argv) > 3 else "0")
+        if cmd == "view" and len(argv) == 4:
+            return view(argv[1], argv[2], argv[3])
+        if cmd == "reset":
+            return reset()
+    except Exception as ex:                       # a display helper must never break the call it shows
+        if os.environ.get("TRIO_LIVE_DEBUG"):
+            raise
+        print(f"trio-live: {ex}", file=sys.stderr)
+        return 0
+    print("usage: trio-live start <agent> <pid> <title> | end <agent> <pid> <exit> | reset", file=sys.stderr)
+    return 2
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv[1:]))

@@ -176,9 +176,9 @@ def call_tool(name, args):
             lessons = tc.lessons_context(tc.project_root(cwd))
             msgs = [{"role": "system", "content": system + ("\n\n" + lessons if lessons else "")},
                     {"role": "user", "content": prompt}]
-            text, err = tc.local_chat(msgs, timeout=_timeout())
+            text, err = tc.local_chat(msgs, timeout=_timeout(), live_title=prompt)
         else:
-            text, err = tc.oneshot(CLI_FOR[name], prompt, cwd, _timeout())
+            text, err = tc.oneshot(CLI_FOR[name], prompt, cwd, _timeout(), live_title=prompt)
         return (tc.cap_output(text), False) if text else (err or "no answer", True)
     task, err = _need(args, "task")
     if err:

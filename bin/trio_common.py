@@ -137,8 +137,47 @@ def local_model(models=None):
 LOCAL_CTX = 16384
 
 
-def local_chat(messages, timeout=600, num_ctx=LOCAL_CTX):
-    """messages = [{"role","content"}, ...]. Returns (text, error). No tools, no files, no shell."""
+# ---------- live view: show a background call in that agent's pane (see bin/trio-live) -----------
+
+def live_begin(agent, title):
+    """Announce a background call. Returns the log file to append to, or "" outside a trio session."""
+    if not os.environ.get("TMUX_PANE") or not title:
+        return ""
+    exe = shutil.which("trio-live") or str(Path(__file__).resolve().parent / "trio-live")
+    if not os.path.exists(exe):
+        return ""
+    first = next((l.strip() for l in str(title).splitlines() if l.strip()), "")
+    try:
+        r = subprocess.run([exe, "start", agent, str(os.getpid()), first[:120]], capture_output=True,
+                           text=True, timeout=15)
+        return r.stdout.strip() if r.returncode == 0 else ""
+    except (OSError, subprocess.TimeoutExpired):
+        return ""
+
+
+def live_finish(agent, log, text="", error=""):
+    if not log:
+        return
+    exe = shutil.which("trio-live") or str(Path(__file__).resolve().parent / "trio-live")
+    try:
+        with open(log, "a") as f:
+            f.write((text or error or "").rstrip() + "\n")
+        subprocess.run([exe, "end", agent, str(os.getpid()), "0" if text else "1"], capture_output=True,
+                       text=True, timeout=15)
+    except (OSError, subprocess.TimeoutExpired):
+        pass
+
+
+def local_chat(messages, timeout=600, num_ctx=LOCAL_CTX, live_title=None):
+    """messages = [{"role","content"}, ...]. Returns (text, error). No tools, no files, no shell.
+    live_title: show this call in the local-model pane of a trio session."""
+    log = live_begin("local", live_title) if live_title else ""
+    text, err = _local_chat(messages, timeout, num_ctx)
+    live_finish("local", log, text, err)
+    return text, err
+
+
+def _local_chat(messages, timeout, num_ctx):
     body = json.dumps({"model": local_model(), "messages": messages, "stream": False,
                        "options": {"num_ctx": num_ctx}}).encode()
     req = urllib.request.Request(local_url() + "/api/chat", data=body,
@@ -547,9 +586,16 @@ def run_command(cmd, stdin_text, cwd, timeout, extra_env=None):
     return out or "", err or "", p.returncode
 
 
-def oneshot(agent, prompt, cwd=None, timeout=600):
+def oneshot(agent, prompt, cwd=None, timeout=600, live_title=None):
     """Read-only one-shot answer from a cloud CLI. Returns (text, error). The prompt travels on stdin
-    or a 0600 file, never on the command line."""
+    or a 0600 file, never on the command line. live_title: shown in that agent's pane of a trio session."""
+    log = live_begin(agent, live_title) if live_title else ""
+    text, err = _oneshot(agent, prompt, cwd, timeout)
+    live_finish(agent, log, text, err)
+    return text, err
+
+
+def _oneshot(agent, prompt, cwd, timeout):
     if agent not in CLOUD_CLIS:
         return "", f"unknown agent {agent}"
     if shutil.which(agent) is None:

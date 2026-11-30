@@ -132,6 +132,16 @@ def _run(cmd, cwd, stdin, timeout, label):
 
 
 def run_agent(agent, prompt, cwd, edit=False, label=""):
+    """Returns (text, error). Inside a trio session the call is shown in that agent's pane."""
+    pane = "local" if agent == "kai" else agent
+    log = trio_common.live_begin(pane, f"team · {label or agent}") if trio_common is not None else ""
+    text, err = _run_agent(agent, prompt, cwd, edit, label)
+    if log:
+        trio_common.live_finish(pane, log, text, err)
+    return text, err
+
+
+def _run_agent(agent, prompt, cwd, edit=False, label=""):
     """Returns (text, error). The prompt always travels by stdin or a 0600 file, never on argv."""
     timeout = BUILD_TIMEOUT if edit else READ_TIMEOUT
     prompt = prompt.replace("@OWNER@", OWNER)

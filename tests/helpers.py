@@ -10,6 +10,8 @@ import unittest
 from http.server import BaseHTTPRequestHandler, HTTPServer
 from pathlib import Path
 
+os.environ.pop("TMUX_PANE", None)   # tests run from inside a trio pane must not touch that session
+
 ROOT = Path(__file__).resolve().parent.parent
 BIN = ROOT / "bin"
 sys.path.insert(0, str(BIN))

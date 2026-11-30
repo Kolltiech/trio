@@ -4,6 +4,9 @@
 # trio layout "claude | codex grok | gemini local"   put the panes where you want them (columns left to
 #                   right, panes in a column top to bottom) · trio swap claude codex · trio save (after
 #                   dragging a border) · trio layout reset. The arrangement is remembered for every session.
+# When one agent asks another in the background (gask, xask, cask, lask, team), that agent's pane shows the
+# call live and its title shows what it is working on; Enter in the live view (or `trio live`) brings the
+# interactive agent back at once. TRIO_LIVE=0 keeps titles only; TRIO_LIVE=off turns it off.
 #   trio            the repo you are in, else the folder you used last time
 #   trio my-repo     a folder with that name (or starting with it) under $TRIO_REPOS
 #                   (default ~/Documents/GitHub:~/code:~/src:~/Developer)
@@ -46,8 +49,13 @@ trio_load_config() {
 }
 trio_load_config
 
-# subcommands: trio setup | doctor | train | mcp | layout | swap | save
+# subcommands: trio setup | doctor | train | mcp | layout | swap | save | live
 case "$1" in
+  live)
+    shift
+    exe="${0:A:h}/trio-live"; [[ -x "$exe" ]] || exe="$(command -v trio-live)"
+    [[ -n "$exe" ]] || { echo "trio: trio-live is not installed (re-run install.sh)" >&2; exit 1; }
+    exec "$exe" "${@:-reset}" ;;
   layout|swap|save)
     sub="$1"; shift
     here="${0:A:h}"
@@ -71,7 +79,7 @@ while [[ "$1" == -* ]]; do
   case "$1" in
     -w) worktree=1 ;;
     --fresh) fresh=1 ;;
-    -h|--help) sed -n '2,27p' "$0" | sed 's/^# \{0,1\}//'; exit 0 ;;
+    -h|--help) sed -n '2,30p' "$0" | sed 's/^# \{0,1\}//'; exit 0 ;;
     *) echo "trio: unknown option $1" >&2; exit 2 ;;
   esac
   shift

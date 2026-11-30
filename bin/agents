@@ -1,5 +1,8 @@
 #!/bin/zsh
-# trio [-w] [--fresh] [dir]   (long name: agents)
+# trio [-w] [--fresh] [dir|name]   (long name: agents)
+#   trio            the repo you are in, else the folder you used last time
+#   trio pamkit     a folder with that name (or starting with it) under $TRIO_REPOS
+#                   (default ~/Documents/GitHub:~/code:~/src:~/Developer)
 # One tmux window with Claude, Grok, Gemini, a local-model pane and a TEAM command strip, all in <dir>.
 # Panes whose CLI is not installed start as a plain shell. TRIO_LOCAL_CMD sets the fourth pane's command
 # (default: `kai` if installed, else `ollama run $TRIO_LOCAL_MODEL` if ollama is installed).
@@ -14,19 +17,45 @@
 # Keys: Ctrl-b then arrow = move between panes · Ctrl-b z = zoom a pane full-screen (again to undo)
 #       Ctrl-b d = detach (agents keep running) · mouse click/scroll works.
 
+setopt extended_glob
+LAYOUT=3   # bump when the pane layout changes
 worktree=0; fresh=0
 while [[ "$1" == -* ]]; do
   case "$1" in
     -w) worktree=1 ;;
     --fresh) fresh=1 ;;
-    -h|--help) sed -n '2,15p' "$0" | sed 's/^# \{0,1\}//'; exit 0 ;;
+    -h|--help) sed -n '2,18p' "$0" | sed 's/^# \{0,1\}//'; exit 0 ;;
     *) echo "trio: unknown option $1" >&2; exit 2 ;;
   esac
   shift
 done
 
-dir="${1:-$PWD}"
-dir="$(cd "$dir" 2>/dev/null && pwd)" || { echo "trio: no such directory: $1" >&2; exit 1; }
+# Which folder?  trio            -> the repo you are standing in, else the folder you used last time
+#                trio pamkit     -> a folder of that name (or starting with it) under $TRIO_REPOS
+#                trio ~/x/y      -> that path
+last_file="${XDG_CONFIG_HOME:-$HOME/.config}/trio/last"
+arg="$1"
+if [[ -z "$arg" ]]; then
+  if git rev-parse --is-inside-work-tree >/dev/null 2>&1; then arg="$PWD"
+  elif [[ -r "$last_file" && -d "$(<"$last_file")" ]]; then arg="$(<"$last_file")"
+  else arg="$PWD"; fi
+elif [[ ! -d "$arg" ]]; then
+  found=""
+  for base in ${(s.:.)${TRIO_REPOS:-$HOME/Documents/GitHub:$HOME/code:$HOME/src:$HOME/Developer}}; do
+    [[ -d "$base" ]] || continue
+    if [[ -d "$base/$arg" ]]; then found="$base/$arg"; break; fi
+    matches=("$base"/(#i)${arg}*(N/))
+    if (( ${#matches} == 1 )); then found="${matches[1]}"; break
+    elif (( ${#matches} > 1 )); then
+      echo "trio: '$arg' matches several folders in $base:" >&2
+      printf '  %s\n' "${matches[@]:t}" >&2; exit 1
+    fi
+  done
+  [[ -n "$found" ]] || { echo "trio: no folder called '$arg' (looked in ${TRIO_REPOS:-~/Documents/GitHub, ~/code, ~/src, ~/Developer})" >&2; exit 1; }
+  arg="$found"
+fi
+dir="$(cd "$arg" 2>/dev/null && pwd)" || { echo "trio: no such directory: $arg" >&2; exit 1; }
+mkdir -p "${last_file:h}" && print -r -- "$dir" > "$last_file"
 name="ai-$(basename "$dir" | tr -c 'A-Za-z0-9_-' '-' | sed 's/-*$//')"
 
 attach() {
@@ -34,6 +63,12 @@ attach() {
 }
 
 if tmux has-session -t "=$name" 2>/dev/null; then
+  have=$(tmux show-options -qv -t "=$name" @trio_layout 2>/dev/null)
+  if (( ! fresh )) && [[ "$have" != "$LAYOUT" ]] && [[ -t 0 ]]; then
+    # a session from an older trio: offer the new layout rather than silently showing the old one
+    read -q "?trio: '$name' was opened by an older version. Rebuild it with the current layout? This closes the agents running in it. [y/N] " && fresh=1
+    echo
+  fi
   if (( fresh )); then tmux kill-session -t "=$name"; else attach; exit; fi
 fi
 
@@ -58,6 +93,7 @@ gemini_pane=$(tmux split-window -t "$grok_pane" -v -l 66% -c "$dir" -P -F '#{pan
 kai_pane=$(tmux split-window -t "$gemini_pane" -v -l 50% -c "$dir" -P -F '#{pane_id}')
 
 tmux set-option -t "$name" mouse on
+tmux set-option -t "$name" @trio_layout "$LAYOUT"
 tmux set-option -t "$name" history-limit 20000
 tmux set-option -w -t "${name}:agents" pane-border-status top
 tmux set-option -w -t "${name}:agents" pane-border-format ' #{@label} '

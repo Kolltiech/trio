@@ -4,7 +4,9 @@ Run Claude Code, Grok Build and Gemini CLI (plus an optional local Ollama model)
 terminal, and hand them a task with one command.
 
 ```
-trio ~/code/my-repo          # one tmux window: Claude | Grok / Gemini / local model | TEAM strip
+trio                         # the repo you are in, else the folder you used last time
+trio my-repo                 # a folder of that name under ~/Documents/GitHub, ~/code, ~/src, ~/Developer
+                             # -> one tmux window: Claude | Grok / Gemini / local model | TEAM strip
 team "why does the sync job retry forever?"
 team "add a --json flag to the export command"
 git diff main... | team "review this"
@@ -64,6 +66,7 @@ Optional environment:
 | `TEAM_LOCAL_URL` | `http://127.0.0.1:11434` | Ollama endpoint for the free "kai" drafter |
 | `TEAM_LOCAL_MODEL` | `qwen2.5-coder` | Ollama model for it |
 | `TRIO_LOCAL_CMD` | `kai`, else `ollama run …` | Command for the fourth pane |
+| `TRIO_REPOS` | `~/Documents/GitHub:~/code:~/src:~/Developer` | Where `trio <name>` looks for a folder |
 | `TRIO_ON_START` | unset | Command run once in a background `auto` window when a session is created (start tunnels, warm a model, kick off a job) |
 | `GASK_MODEL`, `XASK_MODEL` | CLI default | Model for `gask` / `xask` |
 

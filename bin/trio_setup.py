@@ -2,6 +2,7 @@
 trio doctor            the same detection, read-only (also: trio setup --check)
 
   --yes     take every default, ask nothing (also what happens when there is no terminal)
+  --no-status  do not touch the agents' status-row settings
   --check   change nothing; exit 0 if at least one cloud CLI (claude, grok, gemini, codex) and tmux are usable
 
 Config: ${XDG_CONFIG_HOME:-~/.config}/trio/config, plain KEY=value lines. An environment variable of
@@ -15,6 +16,7 @@ import sys
 from pathlib import Path
 
 import trio_common as tc
+import trio_status
 
 STD_REPO_DIRS = ("~/Documents/GitHub", "~/code", "~/src", "~/Developer")
 
@@ -32,6 +34,10 @@ def report(d, out=sys.stdout):
         print(f"  {'ok     ' if t[c] else 'missing'}  {c:<7} {t[c] or tc.INSTALL_HINTS[c]}", file=out)
     print(f"  {'ok     ' if t['tmux'] else 'missing'}  tmux    {t['tmux'] or tc.INSTALL_HINTS['tmux']}", file=out)
     print(f"  {'ok     ' if t['git'] else 'missing'}  git     {t['git'] or tc.INSTALL_HINTS['git']}", file=out)
+    for cli, (state, detail) in trio_status.report_all().items():
+        if state != "not installed":
+            label = {"on": "on", "off": "off", "left alone": "own setting"}.get(state, state)
+            print(f"  status row  {cli:<7} {label}{' (' + detail + ')' if detail else ''}", file=out)
     if models is None:
         why = "ollama is installed but not answering (start it)" if t["ollama"] else tc.INSTALL_HINTS["ollama"]
         print(f"  optional local model: none reachable at {tc.local_url()}; {why}", file=out)
@@ -99,23 +105,23 @@ def main(argv=None):
     new_default = lambda k, v: new.setdefault(k, v)   # keep what the user has, else fill the default
 
     owner_default = existing.get("TEAM_OWNER") or git_user_name() or "the owner"
-    new["TEAM_OWNER"] = ask("1/4  Your name (agents are told what needs you)", owner_default, interactive)
+    new["TEAM_OWNER"] = ask("1/5  Your name (agents are told what needs you)", owner_default, interactive)
 
     models = d["models"]
     if models:
         cur = existing.get("TEAM_LOCAL_MODEL")
         model_default = cur if cur else models[0]
         print(f"     local models found: {', '.join(models)}")
-        new["TEAM_LOCAL_MODEL"] = ask("2/4  Local model for lask, drafts and training", model_default, interactive)
+        new["TEAM_LOCAL_MODEL"] = ask("2/5  Local model for lask, drafts and training", model_default, interactive)
         new_default("TEAM_LOCAL_URL", tc.local_url())
     elif "TEAM_LOCAL_MODEL" in existing:
         pass
     else:
-        print("2/4  No local model found (optional). Install Ollama and `ollama pull` a model, then re-run.")
+        print("2/5  No local model found (optional). Install Ollama and `ollama pull` a model, then re-run.")
 
     found = [p for p in STD_REPO_DIRS if Path(p).expanduser().is_dir()]
     repos_default = existing.get("TRIO_REPOS") or ":".join(str(Path(p).expanduser()) for p in found)
-    new["TRIO_REPOS"] = ask("3/4  Folders searched by `trio <name>` (colon separated)", repos_default, interactive) \
+    new["TRIO_REPOS"] = ask("3/5  Folders searched by `trio <name>` (colon separated)", repos_default, interactive) \
         if repos_default or interactive else ""
     if not new["TRIO_REPOS"]:
         del new["TRIO_REPOS"]
@@ -125,9 +131,16 @@ def main(argv=None):
         new_default("TRIO_TEACHERS", teachers_default)
     if models or "TEAM_LOCAL_MODEL" in existing:
         train_default = "n" if tc.truthy_off(existing.get("TRIO_TRAIN", "1")) else "y"
-        ans = ask("4/4  Train the local model in the background when a session starts? (costs your own CLI usage)",
+        ans = ask("4/5  Train the local model in the background when a session starts? (costs your own CLI usage)",
                   train_default, interactive)
         new["TRIO_TRAIN"] = "0" if ans.lower().startswith("n") else "1"
+    status_default = "n" if tc.truthy_off(existing.get("TRIO_STATUS", "1")) else "y"
+    if "--no-status" in argv:
+        status_on = False
+    else:
+        ans = ask("5/5  Show context % and tokens in each agent's status row?", status_default, interactive)
+        status_on = not ans.lower().startswith("n")
+        new["TRIO_STATUS"] = "1" if status_on else "0"
     new_default("TRIO_TRAIN_EVERY_HOURS", "20")
     new_default("TEAM_CLAUDE_MODEL", "sonnet")
 
@@ -154,6 +167,12 @@ def main(argv=None):
             print(f"saved {cfg_path}")
         else:
             print("not saved")
+    if status_on:
+        print("\nstatus rows (context %, tokens, when to compact):")
+        for cli, (state, detail) in trio_status.apply_all().items():
+            if state == "not installed":
+                continue
+            print(f"  {cli:<7} {state}{' - ' + detail if detail else ''}")
     print("\nNext:  trio   (opens your agents in this repo)    trio doctor   (check again)\n")
     print(MCP_HELP)
     if not ok_cloud:

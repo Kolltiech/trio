@@ -3,6 +3,7 @@
   lask "what does this function do?" < src/util.py
   git diff | lask "write a commit message"
   lask -i                 minimal interactive chat
+  lask -i shows an estimated context use (tokens / window, %) after each answer; /clear resets it
   lask --lessons          print the lessons that would be injected for this repo, then exit
   lask --available        exit 0 if the local model endpoint answers (used by trio)
 
@@ -52,6 +53,10 @@ def main(argv=None):
                 continue
             if line in ("/exit", "/quit"):
                 return 0
+            if line == "/clear":
+                history = list(system)
+                print("[conversation cleared]")
+                continue
             history.append({"role": "user", "content": line})
             text, err = tc.local_chat(history)
             if err:
@@ -60,6 +65,7 @@ def main(argv=None):
                 continue
             history.append({"role": "assistant", "content": text})
             print(text)
+            print(f"[{tc.context_line(tc.estimate_tokens(history), tc.LOCAL_CTX)}; estimate. /clear starts over]")
     question = " ".join(argv).strip()
     piped = tc.read_piped()
     if not question and not piped.strip():

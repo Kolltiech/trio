@@ -40,6 +40,7 @@ CONFIG_KEYS = (
     ("TRIO_TRAIN", "1 = train the local model automatically when a session starts, 0 = never"),
     ("TRIO_TRAIN_EVERY_HOURS", "minimum hours between automatic training runs per repo"),
     ("TRIO_LOCAL_CMD", "command for the fourth pane (default: kai if installed, else lask -i)"),
+    ("TRIO_STATUS", "1 = show context % and tokens in each agent's status row (set up by `trio setup`)"),
     ("TRIO_LESSONS_MAX_BYTES", "most lesson text injected into a local-model prompt"),
     ("TRIO_MCP_TIMEOUT", "seconds a trio-mcp tool call may run before it is stopped"),
 )
@@ -132,7 +133,10 @@ def local_model(models=None):
     return models[0] if models else DEFAULT_LOCAL_MODEL
 
 
-def local_chat(messages, timeout=600, num_ctx=16384):
+LOCAL_CTX = 16384
+
+
+def local_chat(messages, timeout=600, num_ctx=LOCAL_CTX):
     """messages = [{"role","content"}, ...]. Returns (text, error). No tools, no files, no shell."""
     body = json.dumps({"model": local_model(), "messages": messages, "stream": False,
                        "options": {"num_ctx": num_ctx}}).encode()
@@ -145,6 +149,23 @@ def local_chat(messages, timeout=600, num_ctx=16384):
         return "", f"local model call failed: {e}"
     text = re.sub(r"<think>.*?</think>", "", text, flags=re.S).strip()
     return text, "" if text else "local model returned nothing"
+
+
+# ---------- context estimate (same thresholds as bin/trio-statusline) -----------------------------
+
+def context_line(used_tokens, window):
+    """'ctx ~42% 6.9k/16k' plus a hint from the same thresholds the status row uses."""
+    def short(n):
+        return f"{n / 1000:.1f}k".replace(".0k", "k") if n >= 1000 else str(int(n))
+    warn = int(env_float("TRIO_STATUS_WARN", 50))
+    crit = int(env_float("TRIO_STATUS_CRIT", 80))
+    pct = used_tokens / window * 100 if window else 0
+    hint = " compact now" if pct >= crit else " compact at next break" if pct >= warn else ""
+    return f"ctx ~{pct:.0f}% {short(used_tokens)}/{short(window)}{hint}"
+
+
+def estimate_tokens(messages):
+    return sum(len(m.get("content", "")) for m in messages) // 4 + 4 * len(messages)
 
 
 # ---------- projects and lessons ------------------------------------------------------------------

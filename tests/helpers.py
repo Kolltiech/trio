@@ -123,6 +123,13 @@ class IsolatedCase(unittest.TestCase):
         os.environ["XDG_DATA_HOME"] = str(self.data)
         os.environ["PATH"] = f"{self.stubdir}:/usr/bin:/bin"
         os.environ["STUB_LOG"] = str(self.tmp / "stub.log")
+        # status-row edits must never reach a real ~/.claude, ~/.grok, ~/.codex or ~/.gemini
+        self.agentcfg = self.tmp / "agentcfg"
+        self.agentcfg.mkdir()
+        os.environ["TRIO_CLAUDE_SETTINGS"] = str(self.agentcfg / "claude-settings.json")
+        os.environ["TRIO_GROK_CONFIG"] = str(self.agentcfg / "grok-config.toml")
+        os.environ["TRIO_CODEX_CONFIG"] = str(self.agentcfg / "codex-config.toml")
+        os.environ["TRIO_GEMINI_SETTINGS"] = str(self.agentcfg / "gemini-settings.json")
 
     def tearDown(self):
         os.environ.clear()

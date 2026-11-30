@@ -124,6 +124,26 @@ are available, a run starts in the background `auto` window, at most once per `T
 (default 20) per repo, never two at once. `TRIO_TRAIN=0` turns it off. If you set `TRIO_ON_START` it
 is used instead and the built-in run does not start.
 
+## Context % and tokens in every agent
+
+`trio setup` asks (default yes; `--yes` accepts, `--no-status` skips) whether to show context use in
+each installed agent's status row. For each CLI it finds it merges one setting into that CLI's own
+config, after writing a timestamped backup (`<file>.trio-bak-<time>`) beside it, and never overrides a
+status line you already set (it says "already set, left alone"). Running it again changes nothing.
+
+| CLI | File | What is added |
+|---|---|---|
+| Claude Code | `~/.claude/settings.json` | `statusLine` running `trio-statusline` |
+| Grok | `~/.grok/config.toml` | `[ui.status_line]` running `trio-statusline` |
+| Codex | `~/.codex/config.toml` | `status_line` items under `[tui]` (model, context used, tokens, limits, branch, folder) |
+| Gemini CLI | `~/.gemini/settings.json` | `ui.footer.items` with context and token count, `hideContextPercentage = false` |
+
+`trio-statusline` prints for example `Ctx:42% 84k/200k | Sonnet | my-repo | $0.31 | 5h:12% 7d:40% | main`.
+The context figure is green below 50%, yellow from 50% ("compact at next break") and red from 80%
+("compact now"); `TRIO_STATUS_WARN` / `TRIO_STATUS_CRIT` change the thresholds and `NO_COLOR=1` removes
+colour. `lask -i` prints its own estimate after each answer. `trio doctor` shows which CLIs have a status
+row on. If an edit to a TOML file does not parse afterwards, your file is restored from the backup.
+
 ## Settings
 
 `${XDG_CONFIG_HOME:-~/.config}/trio/config`: plain `KEY=value` lines, `#` comments. The file is read
@@ -142,6 +162,8 @@ as data and never executed. **An environment variable of the same name always wi
 | `TRIO_TRAIN_EVERY_HOURS` | `20` | Minimum gap between automatic runs per repo |
 | `TRIO_LOCAL_CMD` | `kai` if installed, else `lask -i` if a local model answers, else a shell | Fourth pane |
 | `TRIO_ON_START` | unset | Command run once in a background `auto` window when a session is created (replaces auto-training) |
+| `TRIO_STATUS` | `1` | `0` = `trio setup` leaves the agents' status rows alone |
+| `TRIO_STATUS_WARN`, `TRIO_STATUS_CRIT` | `50`, `80` | Context % where the status row warns / says compact now |
 | `TRIO_LESSONS_MAX_BYTES` | `6000` | Most lesson text injected into one prompt, newest first |
 | `TRIO_MCP_TIMEOUT`, `TRIO_MCP_TEAM_TIMEOUT` | `600`, `3000` | MCP tool timeouts in seconds |
 | `TEAM_CODEX_MODEL` | CLI default | Model for Codex steps |
@@ -169,7 +191,7 @@ the agents running, `Ctrl-b 1` shows the `auto` window. Mouse click and scroll w
 ## Uninstall
 
 Remove the scripts from your bin folder (`agents trio team gask xask cask lask trio-setup trio-train
-trio-mcp` and the `trio_*.py` files), then `~/.config/trio`, `~/.local/share/trio` and `~/.team` if you
+trio-mcp trio-statusline` and the `trio_*.py` files), then `~/.config/trio`, `~/.local/share/trio` and `~/.team` if you
 want the settings, lessons and logs gone too. Unregister the MCP server with `claude mcp remove trio`
 or by deleting it from the other agent's config.
 

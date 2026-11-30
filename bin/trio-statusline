@@ -1,0 +1,129 @@
+#!/usr/bin/env python3
+"""trio-statusline: one status row for agent CLIs that pipe session JSON to a status-line command.
+
+Works with Claude Code (settings.json "statusLine") and Grok ([ui.status_line] type = "command"),
+which share the same payload convention. Prints, for example:
+
+    Ctx:42% 84k/200k | Sonnet | myrepo | $0.31 | 5h:12% 7d:40% | main
+
+The context figure is green below 50%, yellow from 50% (finish the current step, then compact)
+and red from 80% (compact now); the hint is spelled out so it does not depend on colour.
+Fields the CLI does not send are left out rather than guessed. No network calls.
+
+  TRIO_STATUS_WARN=50  TRIO_STATUS_CRIT=80   thresholds in percent
+  NO_COLOR=1                                 plain text
+"""
+import json
+import os
+import subprocess
+import sys
+
+
+def num(value):
+    try:
+        return float(value)
+    except (TypeError, ValueError):
+        return None
+
+
+def short(tokens):
+    tokens = int(tokens)
+    if tokens >= 1_000_000:
+        return f"{tokens / 1_000_000:.1f}M".replace(".0M", "M")
+    if tokens >= 1000:
+        return f"{tokens / 1000:.0f}k"
+    return str(tokens)
+
+
+def env_int(name, default):
+    try:
+        return int(os.environ.get(name, default))
+    except ValueError:
+        return default
+
+
+def main():
+    try:
+        data = json.load(sys.stdin)
+    except Exception:
+        data = {}
+    if not isinstance(data, dict):
+        data = {}
+
+    def get(*path):
+        cur = data
+        for key in path:
+            if not isinstance(cur, dict):
+                return None
+            cur = cur.get(key)
+        return cur
+
+    colour = not os.environ.get("NO_COLOR")
+    warn, crit = env_int("TRIO_STATUS_WARN", 50), env_int("TRIO_STATUS_CRIT", 80)
+
+    size = num(get("context_window", "context_window_size"))
+    used = num(get("context_window", "context_tokens"))
+    if used is None:
+        used = num(get("context_window", "total_input_tokens"))
+    pct = num(get("context_window", "used_percentage"))
+    if pct is None and used is not None and size:
+        pct = used / size * 100
+    if used is None and pct is not None and size:
+        used = pct / 100 * size
+
+    parts = []
+    hint = ""
+    if pct is None:
+        parts.append("Ctx:?")
+    else:
+        text = f"Ctx:{pct:.0f}%"
+        if used is not None and size:
+            text += f" {short(used)}/{short(size)}"
+        code = "32"
+        if pct >= crit:
+            code, hint = "31", "compact now"
+        elif pct >= warn:
+            code, hint = "33", "compact at next break"
+        parts.append(f"\033[{code}m{text}\033[0m" if colour else text)
+
+    model = get("model", "display_name") or get("model", "id")
+    if model:
+        parts.append(str(model))
+
+    cwd = get("workspace", "current_dir") or get("cwd")
+    if cwd:
+        parts.append(os.path.basename(str(cwd).rstrip("/")) or str(cwd))
+
+    cost = num(get("cost", "total_cost_usd"))
+    if cost is not None:
+        parts.append(f"${cost:.2f}")
+
+    limits = []
+    for label, key in (("5h", "five_hour"), ("7d", "seven_day")):
+        value = num(get("rate_limits", key, "used_percentage"))
+        if value is not None:
+            limits.append(f"{label}:{value:.0f}%")
+    if limits:
+        parts.append(" ".join(limits))
+
+    branch = get("workspace", "branch")
+    if not branch and cwd:
+        try:
+            out = subprocess.run(
+                ["git", "--no-optional-locks", "-C", str(cwd), "rev-parse", "--abbrev-ref", "HEAD"],
+                capture_output=True, text=True, timeout=2, stdin=subprocess.DEVNULL,
+            )
+            branch = out.stdout.strip() if out.returncode == 0 else ""
+        except Exception:
+            branch = ""
+    if branch:
+        parts.append(str(branch))
+
+    if hint:
+        parts.append(f"\033[1m{hint}\033[0m" if colour else hint)
+
+    sys.stdout.write(" | ".join(parts))
+
+
+if __name__ == "__main__":
+    main()

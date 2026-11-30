@@ -194,6 +194,7 @@ trio layout "claude=40 | codex grok=35 | gemini local" # optional column widths 
 trio swap claude codex                                 # exchange two panes
 trio save                                              # remember the sizes after dragging a border with the mouse
 trio layout                                            # show the current and the saved arrangement
+trio layout team 6                                     # height of the TEAM strip in rows (or: team smaller / team bigger)
 trio layout reset                                      # back to the built-in arrangement
 ```
 

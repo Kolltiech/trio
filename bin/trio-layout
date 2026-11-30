@@ -7,14 +7,16 @@
                                     A width in percent is optional:  "claude=40 | codex grok=35 | gemini local"
   trio swap claude codex            exchange two panes
   trio save                         remember the arrangement as it is now (after dragging borders)
+  trio layout team 6                the TEAM strip's height in rows (also: team smaller / team bigger)
   trio layout reset                 back to the built-in arrangement
 
 Names: claude, grok, codex, gemini, local (only those present in the session). The TEAM strip stays
-full width at the bottom; drag its border to change its height.
+full width at the bottom; drag its border or use `trio layout team N` to change its height.
 
 The arrangement is saved in ${XDG_CONFIG_HOME:-~/.config}/trio/layout and used for every session.
 It is re-applied when the terminal is resized or re-attached, so panes keep their proportions.
-A border moved with a tmux resize is remembered automatically; `trio save` does it by hand.
+A border you move is remembered automatically; `trio save` does it by hand. A change in the size of the
+terminal is never taken for a moved border: the saved arrangement is put back instead.
 """
 import json
 import os
@@ -314,6 +316,9 @@ def ensure_hooks(session):
     keep = f"run-shell -b \"{prefix}{me} save -q --auto -t {s}\""
     for hook, cmd in (("client-resized", fit), ("client-attached", fit), ("after-resize-pane", keep)):
         tmux("set-hook", "-t", f"={session}:", hook, cmd)
+    # the window also changes size without a client resizing (another terminal attached to the same
+    # session takes over): tmux rescales every pane then, so fit the arrangement again
+    tmux("set-hook", "-w", "-t", f"={session}:{WINDOW}", "window-resized", fit)
 
 
 def apply(session, spec=None, quiet=False):
@@ -345,6 +350,7 @@ def apply(session, spec=None, quiet=False):
         apply_sizes(session, spec)
         if active:
             tmux("select-pane", "-t", active)
+        tmux("set-option", "-t", f"={session}:", "@trio_win", f"{win['width']}x{win['height']}")
     finally:
         tmux("set-option", "-t", f"={session}:", "@trio_busy", "0")
     return 0
@@ -357,6 +363,12 @@ def save(session, quiet=False, auto=False):
     panes = read_panes(session)
     if not win or not panes or win["zoomed"]:
         return 0 if auto else 1
+    if auto:
+        # tmux also reports a resize when the terminal changes size and it rescales every pane. That is
+        # not someone moving a border: put the saved arrangement back rather than recording the stretch.
+        fitted = tmux("show-options", "-qv", "-t", f"={session}:", "@trio_win")
+        if fitted != f"{win['width']}x{win['height']}":
+            return apply(session, quiet=True)
     spec = observed(panes, win)
     if spec is None:
         if not quiet:
@@ -414,6 +426,8 @@ def main(argv):
         print("now:   " + (describe(normalise(now)) if now else "(not in columns)"))
         saved = load_saved()
         print("saved: " + (describe(reconcile(saved, roles)) if saved else "(built-in arrangement)"))
+        strip = (saved or {}).get("team", TEAM_ROWS) if isinstance(saved, dict) else TEAM_ROWS
+        print(f"TEAM strip: {strip} rows   (trio layout team 6 · team smaller · team bigger)")
         print('change it:  trio layout "claude | codex grok | gemini local"   ·   trio swap claude codex   ·   trio layout reset')
         return 0
     if cmd == "reset":
@@ -424,6 +438,31 @@ def main(argv):
         rc = apply(session, default_spec(roles), quiet=quiet)
         if rc == 0 and not quiet:
             print("back to the built-in arrangement")
+        return rc
+    if cmd == "team":
+        saved = load_saved()
+        now = observed(panes, win)
+        spec = reconcile(saved, roles) if saved else (normalise(now) if now else default_spec(roles))
+        word = args[1].lower() if len(args) > 1 else ""
+        limit = max(3, win["height"] - 8)
+        if word in ("smaller", "less", "-"):
+            rows = spec["team"] - 3
+        elif word in ("bigger", "more", "+"):
+            rows = spec["team"] + 3
+        elif word.isdigit():
+            rows = int(word)
+        elif word in ("reset", "default"):
+            rows = TEAM_ROWS
+        else:
+            print(f"the TEAM strip is {spec['team']} rows.  trio layout team 6   ·   team smaller   ·   team bigger",
+                  file=sys.stderr if word else sys.stdout)
+            return 2 if word else 0
+        spec["team"] = min(max(rows, 3), limit)
+        rc = apply(session, spec, quiet=quiet)
+        if rc == 0:
+            write_saved(spec)
+            if not quiet:
+                print(f"TEAM strip: {spec['team']} rows (saved)")
         return rc
     if cmd == "swap":
         if len(args) != 3:

@@ -184,6 +184,35 @@ class LiveTmuxTests(unittest.TestCase):
         self.assertTrue(path.exists(), "the after-resize-pane hook did not save")
         self.assertEqual(json.loads(path.read_text())["team"], 12)
 
+    def test_terminal_resize_is_not_saved_as_a_moved_border(self):
+        self.assertEqual(self.run_layout("apply").returncode, 0)        # installs the hooks
+        path = self.tmp / "cfg" / "trio" / "layout"
+        for size in (("271", "69"), ("271", "67"), ("200", "50"), ("271", "69")):
+            self.t("resize-window", "-t", "s", "-x", size[0], "-y", size[1])
+            for _ in range(40):
+                if self.panes()["team"][3] == 9:
+                    break
+                time.sleep(0.1)
+            time.sleep(0.5)
+            self.assertEqual(self.panes()["team"][3], 9, f"strip not put back at {size}")
+            self.assertFalse(path.exists(), f"a terminal resize to {size} was saved as an arrangement")
+
+    def test_team_strip_height_command(self):
+        self.t("resize-window", "-t", "s", "-x", "200", "-y", "50")
+        self.run_layout("apply")
+        r = self.run_layout("team", "5")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertEqual(self.panes()["team"][3], 5)
+        path = self.tmp / "cfg" / "trio" / "layout"
+        self.assertEqual(json.loads(path.read_text())["team"], 5)
+        self.run_layout("team", "bigger")
+        self.assertEqual(self.panes()["team"][3], 8)
+        self.run_layout("team", "smaller")
+        self.run_layout("team", "smaller")
+        self.assertEqual(self.panes()["team"][3], 3)                     # never below three rows
+        self.assertEqual(self.run_layout("team", "nonsense").returncode, 2)
+        self.assertEqual(self.panes()["team"][3], 3)
+
     def test_zoomed_window_is_left_alone(self):
         self.run_layout("apply")
         before = self.panes()

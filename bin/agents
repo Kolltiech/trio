@@ -370,6 +370,7 @@ PANES
   trio layout "claude=40 | codex grok | gemini local" with a column width in percent
   trio swap claude codex    exchange two panes
   trio save                 remember sizes after dragging a border
+  trio layout team 6        height of this TEAM strip in rows (also: team smaller · team bigger)
   trio layout               show the arrangement · trio layout reset  = built-in arrangement
   trio live                 bring an interactive agent back from a live view
 

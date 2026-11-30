@@ -64,6 +64,7 @@ Optional environment:
 | `TEAM_LOCAL_URL` | `http://127.0.0.1:11434` | Ollama endpoint for the free "kai" drafter |
 | `TEAM_LOCAL_MODEL` | `qwen2.5-coder` | Ollama model for it |
 | `TRIO_LOCAL_CMD` | `kai`, else `ollama run …` | Command for the fourth pane |
+| `TRIO_ON_START` | unset | Command run once in a background `auto` window when a session is created (start tunnels, warm a model, kick off a job) |
 | `GASK_MODEL`, `XASK_MODEL` | CLI default | Model for `gask` / `xask` |
 
 ## Keys inside trio (tmux defaults)

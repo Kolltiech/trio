@@ -1,0 +1,426 @@
+"""Shared helpers for trio, team, lask, trio-mcp, trio-setup and trio-train (standard library only).
+
+Installed next to the scripts that import it, so `import trio_common` works from a checkout (bin/)
+and from the install directory alike.
+"""
+import fnmatch
+import hashlib
+import json
+import os
+import re
+import shutil
+import signal
+import stat
+import subprocess
+import sys
+import tempfile
+import time
+import urllib.request
+from pathlib import Path
+
+DEFAULT_LOCAL_URL = "http://127.0.0.1:11434"
+DEFAULT_LOCAL_MODEL = "qwen2.5-coder"
+CLOUD_CLIS = ("claude", "grok", "gemini")
+TEACHER_ORDER = ("grok", "gemini", "claude")
+OUTPUT_CAP = 100_000
+
+# Keys the config file may set. Only names with these prefixes are ever exported, so a config file
+# cannot override PATH, HOME, LD_PRELOAD and the like.
+ALLOWED_PREFIXES = ("TRIO_", "TEAM_", "GASK_", "XASK_", "LASK_")
+KEY_RE = re.compile(r"^[A-Z][A-Z0-9_]*$")
+
+# (key, description) in the order they are written to a new config file
+CONFIG_KEYS = (
+    ("TEAM_OWNER", "your name, used in the rules given to every agent"),
+    ("TEAM_LOCAL_URL", "Ollama-compatible endpoint of your local model"),
+    ("TEAM_LOCAL_MODEL", "local model name"),
+    ("TEAM_CLAUDE_MODEL", "model alias for Claude steps"),
+    ("TRIO_REPOS", "folders searched by `trio <name>` (colon separated)"),
+    ("TRIO_TEACHERS", "CLIs that grade the local model in `trio train` (comma separated)"),
+    ("TRIO_TRAIN", "1 = train the local model automatically when a session starts, 0 = never"),
+    ("TRIO_TRAIN_EVERY_HOURS", "minimum hours between automatic training runs per repo"),
+    ("TRIO_LOCAL_CMD", "command for the fourth pane (default: kai if installed, else lask -i)"),
+    ("TRIO_LESSONS_MAX_BYTES", "most lesson text injected into a local-model prompt"),
+    ("TRIO_MCP_TIMEOUT", "seconds a trio-mcp tool call may run before it is stopped"),
+)
+
+
+# ---------- config (plain KEY=value data, never executed) ----------------------------------------
+
+def config_home():
+    base = os.environ.get("XDG_CONFIG_HOME") or str(Path.home() / ".config")
+    return Path(base) / "trio"
+
+
+def data_home():
+    base = os.environ.get("XDG_DATA_HOME") or str(Path.home() / ".local" / "share")
+    return Path(base) / "trio"
+
+
+def config_file():
+    return config_home() / "config"
+
+
+def parse_config(text):
+    out = {}
+    for line in text.splitlines():
+        line = line.strip()
+        if not line or line.startswith("#") or "=" not in line:
+            continue
+        k, v = line.split("=", 1)
+        k, v = k.strip(), v.strip()
+        if len(v) >= 2 and v[0] == v[-1] and v[0] in "\"'":
+            v = v[1:-1]
+        if KEY_RE.match(k) and k.startswith(ALLOWED_PREFIXES):
+            out[k] = v
+    return out
+
+
+def load_config():
+    try:
+        return parse_config(config_file().read_text())
+    except OSError:
+        return {}
+
+
+def apply_config():
+    """Export config values that are not already in the environment (an environment variable wins)."""
+    cfg = load_config()
+    for k, v in cfg.items():
+        os.environ.setdefault(k, v)
+    return cfg
+
+
+def env(key, default=""):
+    v = os.environ.get(key)
+    return v if v not in (None, "") else default
+
+
+def env_float(key, default):
+    try:
+        return float(os.environ.get(key, ""))
+    except ValueError:
+        return default
+
+
+def truthy_off(value):
+    return str(value).strip().lower() in ("0", "off", "false", "no", "never")
+
+
+# ---------- local model (Ollama-compatible) -------------------------------------------------------
+
+def local_url():
+    return env("TEAM_LOCAL_URL", DEFAULT_LOCAL_URL).rstrip("/")
+
+
+def local_models(url=None, timeout=2):
+    """Names of the models the local endpoint serves, or None when it is not reachable."""
+    try:
+        with urllib.request.urlopen((url or local_url()) + "/api/tags", timeout=timeout) as r:
+            data = json.load(r)
+        return [m.get("name", "") for m in data.get("models", []) if m.get("name")]
+    except Exception:
+        return None
+
+
+def local_model(models=None):
+    """The configured model; else the first one the endpoint serves; else the built-in default."""
+    m = os.environ.get("TEAM_LOCAL_MODEL")
+    if m:
+        return m
+    models = models if models is not None else local_models()
+    return models[0] if models else DEFAULT_LOCAL_MODEL
+
+
+def local_chat(messages, timeout=600, num_ctx=16384):
+    """messages = [{"role","content"}, ...]. Returns (text, error). No tools, no files, no shell."""
+    body = json.dumps({"model": local_model(), "messages": messages, "stream": False,
+                       "options": {"num_ctx": num_ctx}}).encode()
+    req = urllib.request.Request(local_url() + "/api/chat", data=body,
+                                 headers={"Content-Type": "application/json"})
+    try:
+        with urllib.request.urlopen(req, timeout=timeout) as r:
+            text = (json.load(r).get("message") or {}).get("content", "")
+    except Exception as e:
+        return "", f"local model call failed: {e}"
+    text = re.sub(r"<think>.*?</think>", "", text, flags=re.S).strip()
+    return text, "" if text else "local model returned nothing"
+
+
+# ---------- projects and lessons ------------------------------------------------------------------
+
+def project_root(cwd=None):
+    cwd = Path(cwd or os.getcwd()).resolve()
+    try:
+        r = subprocess.run(["git", "-C", str(cwd), "rev-parse", "--show-toplevel"],
+                           capture_output=True, text=True, timeout=10, stdin=subprocess.DEVNULL)
+        if r.returncode == 0 and r.stdout.strip():
+            return Path(r.stdout.strip()).resolve()
+    except (OSError, subprocess.SubprocessError):
+        pass
+    return cwd
+
+
+def is_git_repo(cwd):
+    try:
+        r = subprocess.run(["git", "-C", str(cwd), "rev-parse", "--is-inside-work-tree"],
+                           capture_output=True, text=True, timeout=10, stdin=subprocess.DEVNULL)
+        return r.returncode == 0
+    except (OSError, subprocess.SubprocessError):
+        return False
+
+
+def project_slug(root):
+    root = Path(root).resolve()
+    name = re.sub(r"[^A-Za-z0-9_.-]+", "-", root.name).strip("-") or "project"
+    return f"{name}-{hashlib.sha1(str(root).encode()).hexdigest()[:6]}"
+
+
+def lessons_dir():
+    return data_home() / "lessons"
+
+
+def lessons_path(root):
+    return lessons_dir() / f"{project_slug(root)}.md"
+
+
+LESSON_RE = re.compile(r"^\s*-\s*(?:\[(\d{4}-\d{2}-\d{2})\]\s*)?(.+?)\s*$")
+
+
+def _read_lesson_file(path):
+    out = []
+    try:
+        lines = Path(path).read_text().splitlines()
+    except OSError:
+        return out
+    for i, line in enumerate(lines):
+        m = LESSON_RE.match(line)
+        if m:
+            out.append((m.group(1) or "", i, m.group(2)))
+    return out
+
+
+def read_lessons(root):
+    """Every lesson that applies to the project (its own file plus lessons/global.md), newest first."""
+    items = []
+    for n, path in enumerate((lessons_path(root), lessons_dir() / "global.md")):
+        for date, i, text in _read_lesson_file(path):
+            items.append((date, -n, i, text))
+    items.sort(reverse=True)
+    return [(d, t) for d, _, _, t in items]
+
+
+def lessons_cap():
+    try:
+        return max(200, int(os.environ.get("TRIO_LESSONS_MAX_BYTES", "6000")))
+    except ValueError:
+        return 6000
+
+
+HEADER = "Lessons learned from earlier work on this project (apply them where relevant):\n"
+
+
+def lessons_context(root, cap=None):
+    """Lesson text for a system prompt: newest first, never more than `cap` bytes. '' when none."""
+    cap = cap or lessons_cap()
+    out, used = [], len(HEADER.encode())
+    for _date, text in read_lessons(root):
+        line = f"- {text}\n"
+        size = len(line.encode())
+        if used + size > cap:
+            break
+        out.append(line)
+        used += size
+    return HEADER + "".join(out) if out else ""
+
+
+def append_lessons(root, lessons, date=None):
+    path = lessons_path(root)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    date = date or time.strftime("%Y-%m-%d")
+    new = not path.exists()
+    with open(path, "a") as fh:
+        if new:
+            fh.write(f"# trio lessons for {Path(root).name}\n\n")
+        for text in lessons:
+            fh.write(f"- [{date}] {' '.join(text.split())}\n")
+    return path
+
+
+def norm_lesson(text):
+    return re.sub(r"[^a-z0-9]+", " ", text.lower()).strip()
+
+
+# ---------- secrets -------------------------------------------------------------------------------
+
+SECRET_FILE_PATTERNS = (".env*", "*.pem", "*.key", "*.p8", "*.p12", "Secrets.plist", "*credentials*",
+                        "*.keystore", "google-services.json", "GoogleService-Info.plist")
+
+SECRET_SHAPES = re.compile("|".join((
+    r"-----BEGIN [A-Z ]*PRIVATE KEY-----",
+    r"\bAKIA[0-9A-Z]{16}\b",
+    r"\bgh[pousr]_[A-Za-z0-9]{30,}",
+    r"\bgithub_pat_[A-Za-z0-9_]{20,}",
+    r"\bsk-[A-Za-z0-9_-]{20,}",
+    r"\bsk_(?:live|test)_[A-Za-z0-9]{16,}",
+    r"\bxox[baprs]-[A-Za-z0-9-]{10,}",
+    r"\bAIza[0-9A-Za-z_-]{35}",
+    r"\beyJ[A-Za-z0-9_-]{10,}\.eyJ[A-Za-z0-9_-]{10,}",
+    r"(?i)\b(?:password|passwd|secret|api[_-]?key|access[_-]?token|auth[_-]?token)\b\s*[:=]\s*['\"][^'\"\s]{8,}['\"]",
+)))
+
+BINARY_EXT = {".png", ".jpg", ".jpeg", ".gif", ".webp", ".ico", ".pdf", ".zip", ".gz", ".tar", ".tgz", ".bz2",
+              ".xz", ".7z", ".jar", ".class", ".so", ".dylib", ".dll", ".exe", ".bin", ".o", ".a", ".mp3",
+              ".mp4", ".mov", ".wav", ".woff", ".woff2", ".ttf", ".otf", ".eot", ".sqlite", ".db", ".pyc",
+              ".wasm", ".psd", ".ai", ".heic", ".lock"}
+
+
+def is_secret_file(path):
+    p = str(path).replace("\\", "/")
+    base = p.rsplit("/", 1)[-1]
+    for pat in SECRET_FILE_PATTERNS:
+        if fnmatch.fnmatchcase(base, pat) or fnmatch.fnmatchcase(base.lower(), pat.lower()):
+            return True
+    return False
+
+
+def has_secret_shape(text):
+    return bool(SECRET_SHAPES.search(text or ""))
+
+
+def shareable_files(root):
+    """Tracked or untracked-but-not-ignored text files, minus secret-looking and binary ones."""
+    def ls(*a):
+        r = subprocess.run(["git", "-C", str(root), "ls-files", "-z", *a], capture_output=True,
+                           text=True, timeout=30, stdin=subprocess.DEVNULL)
+        return [x for x in r.stdout.split("\0") if x] if r.returncode == 0 else []
+    ignored = set(ls("-c", "-i", "--exclude-standard"))
+    out = []
+    for f in sorted(set(ls("-c", "-o", "--exclude-standard")) - ignored):
+        if is_secret_file(f) or Path(f).suffix.lower() in BINARY_EXT:
+            continue
+        p = Path(root) / f
+        try:
+            if not p.is_file() or p.is_symlink():
+                continue
+            with open(p, "rb") as fh:
+                if b"\0" in fh.read(2048):
+                    continue
+        except OSError:
+            continue
+        out.append(f)
+    return out
+
+
+# ---------- running the cloud CLIs ----------------------------------------------------------------
+
+def _kill_group(p):
+    try:
+        os.killpg(p.pid, signal.SIGKILL)   # p.pid leads its own session/group: only our own children
+    except (ProcessLookupError, PermissionError, OSError):
+        pass
+
+
+def run_command(cmd, stdin_text, cwd, timeout, extra_env=None):
+    """Run cmd in its own process group; kill that group on timeout. Returns (stdout, stderr, rc|None)."""
+    e = dict(os.environ)
+    e.update(extra_env or {})
+    try:
+        p = subprocess.Popen(cmd, stdin=subprocess.PIPE if stdin_text is not None else subprocess.DEVNULL,
+                             stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, cwd=cwd,
+                             start_new_session=True, env=e)
+    except OSError as ex:
+        return "", f"could not start {cmd[0]}: {ex}", 127
+    try:
+        out, err = p.communicate(stdin_text, timeout=timeout)
+    except subprocess.TimeoutExpired:
+        _kill_group(p)
+        try:
+            p.communicate(timeout=5)
+        except Exception:
+            pass
+        return "", f"timed out after {timeout:g}s", None
+    except BrokenPipeError:
+        out, err = "", "child closed its input early"
+    _kill_group(p)   # sweep any stragglers that outlived the CLI
+    return out or "", err or "", p.returncode
+
+
+def oneshot(agent, prompt, cwd=None, timeout=600):
+    """Read-only one-shot answer from a cloud CLI. Returns (text, error). The prompt travels on stdin
+    or a 0600 file, never on the command line."""
+    if agent not in CLOUD_CLIS:
+        return "", f"unknown agent {agent}"
+    if shutil.which(agent) is None:
+        return "", f"{agent} is not installed"
+    cwd = str(cwd) if cwd else None
+    tmp = None
+    try:
+        if agent == "gemini":
+            cmd = ["gemini", "--approval-mode", "plan", "--skip-trust", "-o", "text", "-p",
+                   "Carry out the instructions given above on stdin."]
+            out, err, rc = run_command(cmd, prompt, cwd, timeout)
+        elif agent == "grok":
+            fd, tmp = tempfile.mkstemp(prefix="trio_", suffix=".txt")
+            with os.fdopen(fd, "w") as fh:
+                fh.write(prompt)
+            os.chmod(tmp, 0o600)
+            cmd = ["grok", "--permission-mode", "plan", "--output-format", "plain", "--prompt-file", tmp]
+            out, err, rc = run_command(cmd, None, cwd, timeout)
+        else:
+            cmd = ["claude", "--print", "--output-format", "text", "--model",
+                   env("TEAM_CLAUDE_MODEL", "sonnet"), "--permission-mode", "plan"]
+            out, err, rc = run_command(cmd, prompt, cwd, timeout)
+    finally:
+        if tmp:
+            try:
+                os.unlink(tmp)
+            except OSError:
+                pass
+    out = out.strip()
+    if rc is None:
+        return "", err
+    if rc != 0 and not out:
+        return "", err.strip()[-600:] or f"exit {rc}"
+    return (out, "") if out else ("", "empty answer")
+
+
+def cap_output(text, cap=OUTPUT_CAP):
+    if len(text) <= cap:
+        return text
+    return text[:cap] + f"\n\n[output truncated: {len(text) - cap} more characters]"
+
+
+def read_piped():
+    """Piped input, if any. A file or a pipe that starts delivering within 3 s is read to the end;
+    a terminal, /dev/null or a pipe nobody writes to is ignored instead of blocking forever."""
+    import select
+    try:
+        if sys.stdin is None or sys.stdin.isatty():
+            return ""
+        mode = os.fstat(sys.stdin.fileno()).st_mode
+        if stat.S_ISREG(mode):
+            return sys.stdin.read()
+        if stat.S_ISFIFO(mode) or stat.S_ISSOCK(mode):
+            ready, _, _ = select.select([sys.stdin], [], [], 3)
+            return sys.stdin.read() if ready else ""
+    except (OSError, ValueError):
+        pass
+    return ""
+
+
+# ---------- detection (setup / doctor) ------------------------------------------------------------
+
+INSTALL_HINTS = {
+    "claude": "npm install -g @anthropic-ai/claude-code",
+    "gemini": "npm install -g @google/gemini-cli",
+    "grok": "install xAI's Grok Build CLI (see x.ai), then log in",
+    "ollama": "install from https://ollama.com, then `ollama pull <model>`",
+    "tmux": "brew install tmux  (or: apt install tmux)",
+    "git": "install from https://git-scm.com",
+}
+
+
+def detect():
+    tools = {n: shutil.which(n) for n in ("claude", "grok", "gemini", "ollama", "tmux", "git")}
+    return {"tools": tools, "models": local_models()}

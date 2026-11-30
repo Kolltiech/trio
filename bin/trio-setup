@@ -1,0 +1,4 @@
+#!/usr/bin/env python3
+import sys
+import trio_setup
+sys.exit(trio_setup.main())

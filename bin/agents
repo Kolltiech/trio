@@ -1,11 +1,13 @@
 #!/bin/zsh
 # trio [-w] [--fresh] [dir|name]   (long name: agents)
+# trio setup | doctor | train | mcp   one-time setup, health check, local-model training, MCP server
 #   trio            the repo you are in, else the folder you used last time
 #   trio pamkit     a folder with that name (or starting with it) under $TRIO_REPOS
 #                   (default ~/Documents/GitHub:~/code:~/src:~/Developer)
 # One tmux window with Claude, Grok, Gemini, a local-model pane and a TEAM command strip, all in <dir>.
 # Panes whose CLI is not installed start as a plain shell. TRIO_LOCAL_CMD sets the fourth pane's command
-# (default: `kai` if installed, else `ollama run $TRIO_LOCAL_MODEL` if ollama is installed).
+# (default: `kai` if installed, else `lask -i` if a local model answers, else a plain shell).
+# Settings live in ${XDG_CONFIG_HOME:-~/.config}/trio/config (see `trio setup`); an environment variable wins.
 #   -w        start Grok and Gemini each in their own new git worktree (use when they will BUILD,
 #             so two agents never edit the same checkout). Without -w they share the checkout: fine
 #             for reading, reviewing and research.
@@ -13,18 +15,49 @@
 # Re-running for the same dir re-attaches to the existing session.
 # TRIO_ON_START="command" runs once, in a second tmux window named "auto", each time a session is
 # created (not on re-attach): use it for start-up chores. Look at it with Ctrl-b 1, back with Ctrl-b 0.
+# Without TRIO_ON_START, a session in a git repo starts `trio train --auto` there instead (at most every
+# TRIO_TRAIN_EVERY_HOURS per repo; TRIO_TRAIN=0 turns it off).
 # In the bottom strip:  team "task"  hands one task to all four and prints the result.
 # Keys: Ctrl-b then arrow = move between panes · Ctrl-b z = zoom a pane full-screen (again to undo)
 #       Ctrl-b d = detach (agents keep running) · mouse click/scroll works.
 
 setopt extended_glob
+
+# Settings file: plain KEY=value lines, read as data (never sourced). An environment variable wins.
+trio_load_config() {
+  setopt local_options extended_glob
+  local f="${XDG_CONFIG_HOME:-$HOME/.config}/trio/config" line k v
+  [[ -r "$f" ]] || return 0
+  while IFS= read -r line || [[ -n "$line" ]]; do
+    [[ "$line" == *=* ]] || continue
+    k="${line%%=*}"; v="${line#*=}"
+    k="${k//[[:space:]]/}"
+    [[ "$k" == (TRIO|TEAM|GASK|XASK|LASK)_[A-Z0-9_]## ]] || continue
+    v="${v##[[:space:]]##}"; v="${v%%[[:space:]]##}"
+    if [[ ${#v} -ge 2 && ( ( "${v[1]}" == '"' && "${v[-1]}" == '"' ) || ( "${v[1]}" == "'" && "${v[-1]}" == "'" ) ) ]]; then v="${v[2,-2]}"; fi
+    [[ -z "${(P)k+x}" ]] && export "$k=$v"
+  done < "$f"
+  return 0
+}
+trio_load_config
+
+# subcommands: trio setup | doctor | train | mcp
+case "$1" in
+  setup|doctor|train|mcp)
+    sub="$1"; shift
+    here="${0:A:h}"
+    case "$sub" in doctor) sub=setup; set -- --check "$@" ;; esac
+    exe="$here/trio-$sub"; [[ -x "$exe" ]] || exe="$(command -v trio-$sub)"
+    [[ -n "$exe" ]] || { echo "trio: trio-$sub is not installed (re-run install.sh)" >&2; exit 1; }
+    exec "$exe" "$@" ;;
+esac
 LAYOUT=3   # bump when the pane layout changes
 worktree=0; fresh=0
 while [[ "$1" == -* ]]; do
   case "$1" in
     -w) worktree=1 ;;
     --fresh) fresh=1 ;;
-    -h|--help) sed -n '2,18p' "$0" | sed 's/^# \{0,1\}//'; exit 0 ;;
+    -h|--help) sed -n '2,22p' "$0" | sed 's/^# \{0,1\}//'; exit 0 ;;
     *) echo "trio: unknown option $1" >&2; exit 2 ;;
   esac
   shift
@@ -42,6 +75,7 @@ if [[ -z "$arg" ]]; then
 elif [[ ! -d "$arg" ]]; then
   found=""
   for base in ${(s.:.)${TRIO_REPOS:-$HOME/Documents/GitHub:$HOME/code:$HOME/src:$HOME/Developer}}; do
+    base="${base/#\~/$HOME}"
     [[ -d "$base" ]] || continue
     if [[ -d "$base/$arg" ]]; then found="$base/$arg"; break; fi
     matches=("$base"/(#i)${arg}*(N/))
@@ -110,17 +144,21 @@ tmux set-option -p -t "$team_pane"   @label 'TEAM · type:  team "your task"   (
 local_cmd="$TRIO_LOCAL_CMD"
 if [[ -z "$local_cmd" ]]; then
   if command -v kai >/dev/null; then local_cmd="kai"
-  elif command -v ollama >/dev/null; then local_cmd="ollama run ${TRIO_LOCAL_MODEL:-qwen2.5-coder}"; fi
+  elif command -v lask >/dev/null && lask --available >/dev/null 2>&1; then local_cmd="lask -i"; fi
 fi
 command -v claude >/dev/null && tmux send-keys -t "$claude_pane" 'claude' C-m
 command -v grok   >/dev/null && tmux send-keys -t "$grok_pane" "grok$wt" C-m
 command -v gemini >/dev/null && tmux send-keys -t "$gemini_pane" "gemini$wt" C-m
 [[ -n "$local_cmd" ]] && tmux send-keys -t "$kai_pane" "$local_cmd" C-m
 
-# optional start-up chores, out of the way in their own window
+# optional start-up chores, out of the way in their own window. TRIO_ON_START (your own script) wins;
+# otherwise a repo with a local model and a teacher CLI gets a background training run when one is due.
 if [[ -n "$TRIO_ON_START" ]]; then
   auto_pane=$(tmux new-window -d -t "${name}:" -n auto -c "$dir" -P -F '#{pane_id}')
   tmux send-keys -t "$auto_pane" "$TRIO_ON_START" C-m
+elif command -v trio-train >/dev/null && (cd "$dir" && trio-train --auto-check) >/dev/null 2>&1; then
+  auto_pane=$(tmux new-window -d -t "${name}:" -n auto -c "$dir" -P -F '#{pane_id}')
+  tmux send-keys -t "$auto_pane" "trio-train --auto" C-m
 fi
 
 tmux select-pane -t "$team_pane"

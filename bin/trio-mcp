@@ -1,0 +1,4 @@
+#!/usr/bin/env python3
+import sys
+import trio_mcp
+sys.exit(trio_mcp.main())

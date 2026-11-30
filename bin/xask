@@ -4,6 +4,23 @@
 #     git diff main... | xask "review this diff for bugs; rank findings HIGH/MED/LOW with file:line"
 #     xask "is the retry logic in src/sync safe under concurrent writers?"   (run from the repo root)
 #   XASK_MODEL=<id> picks a model. Read-only: runs in Grok's plan mode, so it cannot edit files.
+# settings file (KEY=value lines read as data; an environment variable wins)
+trio_load_config() {
+  setopt local_options extended_glob
+  local f="${XDG_CONFIG_HOME:-$HOME/.config}/trio/config" line k v
+  [[ -r "$f" ]] || return 0
+  while IFS= read -r line || [[ -n "$line" ]]; do
+    [[ "$line" == *=* ]] || continue
+    k="${line%%=*}"; v="${line#*=}"
+    k="${k//[[:space:]]/}"
+    [[ "$k" == (TRIO|TEAM|GASK|XASK|LASK)_[A-Z0-9_]## ]] || continue
+    v="${v##[[:space:]]##}"; v="${v%%[[:space:]]##}"
+    if [[ ${#v} -ge 2 && ( ( "${v[1]}" == '"' && "${v[-1]}" == '"' ) || ( "${v[1]}" == "'" && "${v[-1]}" == "'" ) ) ]]; then v="${v[2,-2]}"; fi
+    [[ -z "${(P)k+x}" ]] && export "$k=$v"
+  done < "$f"
+  return 0
+}
+trio_load_config
 if [[ $# -eq 0 || "$1" == "-h" || "$1" == "--help" ]]; then sed -n '2,6p' "$0" | sed 's/^# \{0,1\}//'; exit 0; fi
 args=(--permission-mode plan --output-format plain)
 [[ -n "$XASK_MODEL" ]] && args+=(-m "$XASK_MODEL")

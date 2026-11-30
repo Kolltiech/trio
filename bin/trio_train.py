@@ -509,7 +509,7 @@ def do_train(root, args, auto=False):
         note(f"trio train: no local model answering at {tc.local_url()} (start Ollama, or set TEAM_LOCAL_URL)")
         return 1
     teachers = Teachers(names, tc_timeout())
-    run_id = time.strftime("%Y%m%d-%H%M%S")
+    run_id = time.strftime("%Y%m%d-%H%M%S") + f"{int(time.time() * 1000) % 1000:03d}"
     slug = tc.project_slug(root)
     replay_of, before = None, None
     tasks = []

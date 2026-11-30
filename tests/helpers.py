@@ -27,6 +27,11 @@ log = os.environ.get("STUB_LOG")
 if log:
     with open(log, "a") as fh:
         fh.write(name + " " + " ".join(argv) + "\\n")
+if mode == "flaky":
+    cf = os.environ["STUB_COUNT"] + "." + name
+    k = int(open(cf).read()) if os.path.exists(cf) else 0
+    open(cf, "w").write(str(k + 1))
+    mode = "ok" if k == 0 else "fail"
 if mode == "fail":
     sys.stderr.write("boom"); sys.exit(3)
 if mode == "sleep":

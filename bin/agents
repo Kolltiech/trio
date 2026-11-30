@@ -2,7 +2,7 @@
 # trio [-w] [--fresh] [dir|name]   (long name: agents)
 # trio setup | doctor | train | mcp   one-time setup, health check, local-model training, MCP server
 #   trio            the repo you are in, else the folder you used last time
-#   trio pamkit     a folder with that name (or starting with it) under $TRIO_REPOS
+#   trio my-repo     a folder with that name (or starting with it) under $TRIO_REPOS
 #                   (default ~/Documents/GitHub:~/code:~/src:~/Developer)
 # One tmux window with Claude, Grok, Gemini, a local-model pane and a TEAM command strip, all in <dir>.
 # Panes whose CLI is not installed start as a plain shell. TRIO_LOCAL_CMD sets the fourth pane's command
@@ -64,7 +64,7 @@ while [[ "$1" == -* ]]; do
 done
 
 # Which folder?  trio            -> the repo you are standing in, else the folder you used last time
-#                trio pamkit     -> a folder of that name (or starting with it) under $TRIO_REPOS
+#                trio my-repo     -> a folder of that name (or starting with it) under $TRIO_REPOS
 #                trio ~/x/y      -> that path
 last_file="${XDG_CONFIG_HOME:-$HOME/.config}/trio/last"
 arg="$1"

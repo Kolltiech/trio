@@ -1,25 +1,44 @@
 # trio
 
-Run Claude Code, Grok Build and Gemini CLI (plus an optional local Ollama model) side by side in one
-terminal, and hand them a task with one command.
+Run Claude Code, Grok Build and Gemini CLI side by side in one terminal, hand them a task with one
+command, let them call each other as MCP tools, and teach a free local model about your repo.
+
+You bring the CLIs (already logged in to your own accounts). trio is glue: a tmux layout, a task
+router, an MCP server and a small lesson memory for a local Ollama model. It has no servers, no
+accounts and no dependencies beyond Python 3, zsh and tmux.
+
+## Quick start
 
 ```
-trio                         # the repo you are in, else the folder you used last time
-trio my-repo                 # a folder of that name under ~/Documents/GitHub, ~/code, ~/src, ~/Developer
-                             # -> one tmux window: Claude | Grok / Gemini / local model | TEAM strip
-team "why does the sync job retry forever?"
-team "add a --json flag to the export command"
-git diff main... | team "review this"
+curl -fsSL https://raw.githubusercontent.com/Kolltiech/trio/main/install.sh | sh
+trio setup
+trio
 ```
 
-## What you get
+`trio setup` checks what you have, asks at most four short questions (Enter accepts each default)
+and writes the settings file. `trio` opens one tmux window for the repo you are standing in. Setup is
+optional: `trio` works with nothing configured.
+
+Needs macOS or Linux, `python3` (3.9+), `zsh`, `git`, [tmux](https://github.com/tmux/tmux) and at
+least one of the `claude`, `grok` and `gemini` CLIs. [Ollama](https://ollama.com) is optional and adds
+a free local model. Missing CLIs are skipped.
+
+Install from a checkout instead: `git clone https://github.com/Kolltiech/trio && cd trio && ./install.sh`.
+Scripts go to `~/.local/bin` (set `TRIO_BIN_DIR` to change it); the installer says so if that folder is
+not on your PATH. Running it again updates.
+
+## Commands
 
 | Command | What it does |
 |---|---|
-| `trio [-w] [--fresh] [dir]` | Opens (or re-attaches to) a tmux session for `dir` with a pane per agent and a command strip. `-w` starts Grok and Gemini in their own git worktrees so two agents never edit the same checkout. |
-| `team "task"` | A router picks the kind of task, a lead and a reviewer. The lead does the work headlessly, a reviewer from a different model family checks it, the lead revises once if needed, and the result is printed. |
-| `gask "question" [< file]` | One-shot, read-only answer from Gemini. |
-| `xask "question" [< file]` | One-shot, read-only answer from Grok. |
+| `trio [-w] [--fresh] [dir or name]` | Opens (or re-attaches to) a tmux session with Claude, Grok, Gemini, a local-model pane and a command strip. Bare `trio` uses the repo you are in, else the one you used last. `trio name` finds a folder by name under `TRIO_REPOS`. `-w` gives Grok and Gemini their own git worktrees so two agents never edit one checkout. |
+| `trio setup [--yes]` | Detects your CLIs and local models, asks up to four questions, shows the change, writes the config, and prints the MCP add-commands. `--yes` (or no terminal) takes every default. |
+| `trio doctor` | Same detection, changes nothing. Exit 0 when at least one cloud CLI and tmux are usable. |
+| `team "task"` | A router picks the kind of task, a lead and a reviewer. The lead works headlessly, a reviewer from another model family checks it, the lead revises once. `team -n "task"` shows the routing only. |
+| `gask "question"`, `xask "question"` | One-shot, read-only answers from Gemini and Grok. Pipe a file in: `git diff | xask "review this"`. |
+| `lask "question"` | One-shot answer from your local model with its lessons injected. `lask -i` chats, `lask --lessons` shows what would be injected. |
+| `trio train` | Practice tasks, graded by the cloud CLIs, saved as lessons (see Training). |
+| `trio mcp` / `trio-mcp` | The MCP server (see below). |
 
 ### How `team` routes
 
@@ -32,52 +51,133 @@ git diff main... | team "review this"
 | Build or fix | Grok | Gemini |
 | Auth, billing, access policies, security, migrations | Claude | Grok |
 
-`team -n "task"` shows the routing and runs nothing. `--lead`, `--reviewer`, `--kind`, `--no-review`
-and `--rounds` override it. Every run is logged under `~/.team/runs/`.
+`--lead`, `--reviewer`, `--kind`, `--no-review` and `--rounds` override it. Every run is logged under
+`~/.team/runs/`.
 
-### Safety
+## Use trio from your other agents (MCP)
 
-- A build never touches your checkout: it is made in a new git worktree on a `team/<time>-<slug>`
-  branch. `team` prints the commands to merge or discard it. Nothing is pushed, merged or deployed.
+`trio-mcp` is a standard-library MCP server over stdio. It offers six tools: `ask_gemini`, `ask_grok`,
+`ask_claude`, `ask_local`, `team_plan` and `team_run`. A tool whose CLI is not installed is not listed.
+Each call has a timeout (`TRIO_MCP_TIMEOUT`, default 600 s; `TRIO_MCP_TEAM_TIMEOUT` for `team_run`,
+default 3000 s), the child process is killed when it runs out, and output is capped at 100,000
+characters.
+
+Register it once with the agent you already use:
+
+```
+claude mcp add --scope user trio -- trio-mcp       # Claude Code
+gemini mcp add --scope user trio trio-mcp          # Gemini CLI
+```
+
+Cursor, in `~/.cursor/mcp.json`:
+
+```json
+{ "mcpServers": { "trio": { "command": "trio-mcp" } } }
+```
+
+Codex, in `~/.codex/config.toml`:
+
+```toml
+[mcp_servers.trio]
+command = "trio-mcp"
+```
+
+(The Claude Code and Gemini CLI commands were checked against `claude mcp add --help` and
+`gemini mcp add --help`; the Cursor and Codex snippets follow their documented formats and were not
+run here.) Restart the agent afterwards.
+
+## Training your own local model
+
+`trio train`, run inside a git repo, teaches a local Ollama model about that repo. **This is lesson
+memory, not fine-tuning: no model weights change.** What changes is a short, dated lessons file that
+is added to the model's prompt every time you use `lask`, `team`'s local agent or `ask_local`.
+
+1. A teacher writes N practice tasks (default 3) from a list of your git-tracked text files and a few
+   short excerpts. Secret-looking files (`.env*`, `*.pem`, `*.key`, `*.p8`, `*.p12`, `Secrets.plist`,
+   `*credentials*`, `*.keystore`, `google-services.json`, `GoogleService-Info.plist`), binaries and
+   git-ignored files are never offered, and an excerpt or task that looks like it contains a key or
+   token is dropped. Or bring your own: `--task-file`.
+2. The local model attempts each task with its current lessons. It has no tools, writes no files and
+   runs no commands.
+3. Each teacher (whichever of grok, gemini, claude you have; change with `--teachers`) scores the
+   attempt `SCORE: n/10`, with corrections and proposed lessons. A teacher that is missing, times out
+   or does not return a score is dropped for that run.
+4. One teacher call merges everything into at most 5 new, general, non-duplicate lessons, appended to
+   `${XDG_DATA_HOME:-~/.local/share}/trio/lessons/<project>.md`. You can read and edit that file.
+   Lessons in `lessons/global.md` apply to every project.
+5. Every task, attempt, grade and lesson is logged as JSONL in `.../trio/train/runs/`.
+
+```
+trio train --dry-run              # everything except saving lessons
+trio train                        # a real run
+trio train --replay last          # same tasks again; prints the score change
+trio train --tasks 5 --teachers grok,gemini
+```
+
+**Cost.** A run makes N + N x (teachers) + 1 calls to your own CLI subscriptions: about 10 with the
+defaults and two teachers, plus N free local calls.
+
+**Privacy.** The task prompts, the local model's answers and the excerpts leave your machine to the
+teacher CLIs you installed. Teachers run in an empty folder and only see what trio sends.
+
+**Automatic.** When a `trio` session starts in a git repo and a local model plus at least one teacher
+are available, a run starts in the background `auto` window, at most once per `TRIO_TRAIN_EVERY_HOURS`
+(default 20) per repo, never two at once. `TRIO_TRAIN=0` turns it off. If you set `TRIO_ON_START` it
+is used instead and the built-in run does not start.
+
+## Settings
+
+`${XDG_CONFIG_HOME:-~/.config}/trio/config`: plain `KEY=value` lines, `#` comments. The file is read
+as data and never executed. **An environment variable of the same name always wins.**
+`trio setup` writes it; you can also edit it by hand.
+
+| Key | Default | Meaning |
+|---|---|---|
+| `TEAM_OWNER` | `the owner` | Your name, used in the rules given to agents ("Needs <name>") |
+| `TEAM_LOCAL_URL` | `http://127.0.0.1:11434` | Ollama-compatible endpoint of the local model |
+| `TEAM_LOCAL_MODEL` | `qwen2.5-coder` for `team`; first installed model for `lask`, `train`, MCP | Local model |
+| `TEAM_CLAUDE_MODEL` | `sonnet` | Model alias for Claude steps |
+| `TRIO_REPOS` | `~/Documents/GitHub:~/code:~/src:~/Developer` | Where `trio <name>` looks |
+| `TRIO_TEACHERS` | installed ones of grok, gemini, claude | Teachers for `trio train` |
+| `TRIO_TRAIN` | `1` | `0` = never train automatically |
+| `TRIO_TRAIN_EVERY_HOURS` | `20` | Minimum gap between automatic runs per repo |
+| `TRIO_LOCAL_CMD` | `kai` if installed, else `lask -i` if a local model answers, else a shell | Fourth pane |
+| `TRIO_ON_START` | unset | Command run once in a background `auto` window when a session is created (replaces auto-training) |
+| `TRIO_LESSONS_MAX_BYTES` | `6000` | Most lesson text injected into one prompt, newest first |
+| `TRIO_MCP_TIMEOUT`, `TRIO_MCP_TEAM_TIMEOUT` | `600`, `3000` | MCP tool timeouts in seconds |
+| `GASK_MODEL`, `XASK_MODEL` | CLI default | Model for `gask` / `xask` |
+
+## Safety
+
+- A `team` build never touches your checkout: it is made in a new git worktree on a `team/<time>-<slug>`
+  branch, and `team` prints the commands to merge or discard it. Nothing is pushed, merged or deployed.
+  `team_run` over MCP keeps all of this.
 - Every agent gets the same standing rules: stay in the working folder; never push, merge, deploy,
-  change a database, send messages or spend money; list such steps for the owner instead.
+  change a database, send messages or spend money.
 - Read-only steps run in each CLI's plan mode. Build steps run in the CLI's `auto` permission mode,
   so the agent can edit files and run commands inside the worktree: read `bin/team` before trusting
   it with a repo you care about.
 - Prompts travel by stdin or a 0600 temp file, never on the command line.
-- Grok, Gemini and Claude are cloud services. Do not pipe secrets, credentials, health data or
-  customer data into `team`, `gask` or `xask`.
-
-## Install
-
-Needs macOS or Linux, `zsh`, `python3`, [tmux](https://github.com/tmux/tmux), and whichever of the
-`claude`, `grok` and `gemini` CLIs you use, each already logged in. Missing ones are skipped.
-
-```
-git clone https://github.com/Kolltiech/trio && cd trio && ./install.sh
-```
-
-Optional environment:
-
-| Variable | Default | Meaning |
-|---|---|---|
-| `TEAM_OWNER` | `the owner` | Your name, used in the rules given to agents ("Needs <name>") |
-| `TEAM_CLAUDE_MODEL` | `sonnet` | Model alias for Claude steps |
-| `TEAM_LOCAL_URL` | `http://127.0.0.1:11434` | Ollama endpoint for the free "kai" drafter |
-| `TEAM_LOCAL_MODEL` | `qwen2.5-coder` | Ollama model for it |
-| `TRIO_LOCAL_CMD` | `kai`, else `ollama run …` | Command for the fourth pane |
-| `TRIO_REPOS` | `~/Documents/GitHub:~/code:~/src:~/Developer` | Where `trio <name>` looks for a folder |
-| `TRIO_ON_START` | unset | Command run once in a background `auto` window when a session is created (start tunnels, warm a model, kick off a job) |
-| `GASK_MODEL`, `XASK_MODEL` | CLI default | Model for `gask` / `xask` |
+- Grok, Gemini and Claude are cloud services. Do not send secrets, credentials, health data or
+  customer data through `team`, `gask`, `xask`, `trio train` or the MCP tools.
 
 ## Keys inside trio (tmux defaults)
 
-`Ctrl-b` then an arrow moves between panes, `Ctrl-b z` zooms one pane, `Ctrl-b d` detaches and
-leaves the agents running. Mouse click and scroll work.
+`Ctrl-b` then an arrow moves between panes, `Ctrl-b z` zooms one pane, `Ctrl-b d` detaches and leaves
+the agents running, `Ctrl-b 1` shows the `auto` window. Mouse click and scroll work.
+
+## Uninstall
+
+Remove the scripts from your bin folder (`agents trio team gask xask lask trio-setup trio-train
+trio-mcp` and the `trio_*.py` files), then `~/.config/trio`, `~/.local/share/trio` and `~/.team` if you
+want the settings, lessons and logs gone too. Unregister the MCP server with `claude mcp remove trio`
+or by deleting it from the other agent's config.
 
 ## Status
 
-Small personal tooling, shared as-is. The CLIs it drives change their flags often; if a step fails,
-check `claude --help`, `grok --help` and `gemini --help` against the commands in `bin/team`.
+Small tooling, shared as-is. The CLIs it drives change their flags often; if a step fails, check
+`claude --help`, `grok --help` and `gemini --help` against the commands in `bin/team` and
+`bin/trio_common.py`. Run the tests with `python3 -m unittest discover -s tests` (standard library
+only; the cloud CLIs and Ollama are stubbed).
 
 MIT licence.

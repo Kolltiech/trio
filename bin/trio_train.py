@@ -202,7 +202,7 @@ def grade_prompt(task, attempt, lessons_text):
 def consolidate_prompt(proposals, current):
     return ("You maintain a short list of lessons that a small local coding model reads before every task. "
             f"Merge the proposals below into AT MOST {MAX_LESSONS} NEW lessons: general (useful beyond one "
-            "task), concrete, one sentence each, not duplicating the current lessons, no secrets. Fewer is "
+            "task), concrete, one short sentence each (under 200 characters), not duplicating the current lessons, no secrets. Fewer is "
             "fine. Reply with ONLY lines of the form\nLESSON: <text>\n\n"
             f"## Current lessons\n{current or '(none)'}\n\n## Proposals from teachers\n"
             + "\n".join(f"- ({who}) {t}" for who, t in proposals) + "\n")

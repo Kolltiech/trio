@@ -67,7 +67,8 @@ characters.
 
 A tool call's `cwd` must be inside the folder where `trio-mcp` was started, or inside a folder listed in
 `TRIO_REPOS` or `TRIO_MCP_ROOTS` (colon separated). Paths are compared after resolving symlinks and
-`..`; anything else is refused with an error. Without `cwd` the start folder is used. This stops an
+`..`; anything else is refused with an error. Without `cwd` the start folder is used. A start folder of
+`/` or your home folder is treated as too broad and refused unless `TRIO_MCP_ROOTS` names it. This stops an
 agent that talks to trio from pointing a cloud CLI at, say, `~/.ssh`.
 
 Register it once with the agent you already use:
@@ -124,19 +125,24 @@ defaults and two teachers, plus N free local calls.
 **Privacy.** The task prompts, the local model's answers and the excerpts leave your machine to the
 teacher CLIs you installed. Teachers run in an empty folder and only see what trio sends.
 
-**Every prompt is checked first.** Whatever goes to a teacher (task excerpts, the local model's answer,
-the merge request) passes one check that refuses text containing a literal credential (variables such as
-`DB_PASSWORD = "..."`, `client_secret: ...`, URLs with `user:pass@`, bearer tokens, private-key headers,
-well-known token prefixes). A blocked task is skipped and logged; it is not sent. Config-like files
-(`*.yaml`, `*.json`, `*.toml`, `*.ini`, anything named config or settings) are never excerpted. This is
-a safety net, not a guarantee: keep secrets out of tracked files.
+**The secret filter is best-effort pattern matching, not a guarantee.** Whatever goes to a teacher (task
+excerpts, the local model's answer, the merge request) passes one check. It skips secret-named files
+(`.env*`, keys, `*secret*`, ...) and config-like files (`*.yaml`, `*.json`, `*.toml`, `*.ini`, anything named
+config or settings), then removes every line where a name containing password, secret, token, api key,
+private key, auth, credential, dsn and the like is followed by a quoted string or a literal value, and every
+line holding a known token shape (GitHub, GitLab, npm, Slack, AWS, Google, SendGrid, ...), a URL with
+`user:pass@`, or a bearer/basic header. Removed lines are replaced by `[line removed by trio: possible secret]`;
+a task that would lose more than a third of its lines is dropped instead. The log records how many lines
+were removed, never what they said. Some harmless lines are removed too. **Do not run training in a repo
+whose tracked files contain live secrets**: a pattern filter will miss some.
 
 **Automatic, only after you agree.** Background training is off until you run `trio setup --train` (or
 answer yes to the setup question), which writes `TRIO_TRAIN=1` to the config after telling you that short
 excerpts of the repo's tracked files go to your teacher CLIs. With that on, a `trio` session in a git
 repo with a local model and at least one teacher starts a run in the background `auto` window, at most
 once per `TRIO_TRAIN_EVERY_HOURS` (default 20) per repo, never two at once. `TRIO_TRAIN=0` in the
-environment turns it off; an environment value of 1 cannot turn it on. If you set `TRIO_ON_START` it is
+environment turns it off; an environment value of 1 cannot turn it on (the config file written by
+`trio setup --train` is the only way to enable it, and only the value `1` counts). If you set `TRIO_ON_START` it is
 used instead and the built-in run does not start. A manual `trio train` always works and prints the same
 one-line notice about what is sent.
 

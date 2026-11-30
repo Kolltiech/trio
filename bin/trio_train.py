@@ -135,8 +135,10 @@ def parse_tasks(text, n):
     out = []
     for it in items if isinstance(items, list) else []:
         t = it.get("task") if isinstance(it, dict) else it
-        if isinstance(t, str) and t.strip() and not tc.has_secret_shape(t):
-            out.append(t.strip()[:4000])
+        if isinstance(t, str) and t.strip():
+            clean, _ = clean_task(t.strip()[:4000])
+            if clean is not None:
+                out.append(clean)
         if len(out) >= n:
             break
     return out
@@ -156,8 +158,14 @@ def load_task_file(path):
 
 # ---------- tasks from the repo -------------------------------------------------------------------
 
-def pick_excerpts(root, files):
-    """A few short, secret-free excerpts of source files, spread across the repo."""
+def clean_task(text):
+    """-> (cleaned text, removed line count) or (None, removed) when too much of it looked secret."""
+    clean, removed, total = tc.sanitize(text)
+    return (None if tc.too_redacted(removed, total) else clean), removed
+
+
+def pick_excerpts(root, files, stats=None):
+    """A few short excerpts of source files, spread across the repo, with suspect lines removed."""
     cands = [f for f in files if Path(f).suffix.lower() in CODE_EXT and not tc.is_config_like(f)]
     if not cands:
         cands = files
@@ -169,7 +177,12 @@ def pick_excerpts(root, files):
         except OSError:
             continue
         body = "\n".join(lines)[:EXCERPT_CHARS]
-        if not body.strip() or tc.guard_outbound(body):
+        if not body.strip():
+            continue
+        body, removed, total = tc.sanitize(body)
+        if stats is not None:
+            stats["removed"] = stats.get("removed", 0) + removed
+        if tc.too_redacted(removed, total):
             continue
         out.append((f, body))
         if len(out) >= EXCERPT_FILES:
@@ -177,8 +190,8 @@ def pick_excerpts(root, files):
     return out
 
 
-def task_prompt(root, files, n):
-    ex = pick_excerpts(root, files)
+def task_prompt(root, files, n, stats=None):
+    ex = pick_excerpts(root, files, stats)
     listing = "\n".join(files[:300])
     excerpts = "\n\n".join(f"### {f}\n```\n{b}\n```" for f, b in ex)
     return (f"You write practice tasks for a small local coding model that works on the repository "
@@ -213,7 +226,7 @@ class Teachers:
     """Tracks which teachers are still usable in this run."""
 
     def __init__(self, names, timeout=TEACHER_TIMEOUT):
-        self.names, self.dropped, self.timeout, self.calls = list(names), {}, timeout, 0
+        self.names, self.dropped, self.timeout, self.calls, self.redacted = list(names), {}, timeout, 0, 0
 
     @property
     def active(self):
@@ -226,9 +239,11 @@ class Teachers:
 
     def call(self, name, prompt):
         """Every prompt bound for a cloud CLI goes through here: refused when it looks like it holds a secret."""
-        why = tc.guard_outbound(prompt)
-        if why:
-            return "", f"blocked: not sent, it looks like it contains a secret ({why})"
+        clean, removed, total = tc.sanitize(prompt)
+        if tc.too_redacted(removed, total):
+            return "", f"blocked: not sent, {removed} of {total} lines looked like secrets"
+        self.redacted += removed
+        prompt = clean
         self.calls += 1
         with tempfile.TemporaryDirectory(prefix="trio_teach_") as empty:   # teachers see only what we send
             return tc.oneshot(name, prompt, empty, self.timeout)
@@ -301,15 +316,20 @@ def run_train(root, tasks, teachers, log, dry_run, save_lessons=True):
     proposals = []
     for i, task in enumerate(tasks):
         text, err = tc.local_chat([{"role": "system", "content": sysmsg}, {"role": "user", "content": task}])
-        log.write("attempt", i=i, ok=bool(text), attempt=text, error=err)
         if not text:
+            log.write("attempt", i=i, ok=False, error=err)
             note(f"  task {i + 1}: local model failed ({err})")
             continue
-        why = tc.guard_outbound(task + "\n" + text)
-        if why:
-            note(f"  task {i + 1}: not sent to teachers ({why})")
-            log.write("blocked", i=i, reason=why)
+        both, removed, total = tc.sanitize(task + "\n" + text)
+        if tc.too_redacted(removed, total):
+            note(f"  task {i + 1}: not sent to teachers (more than a third of it looked like secrets)")
+            log.write("attempt", i=i, ok=True, redacted_lines=removed, blocked=True)
+            log.write("blocked", i=i, reason="too many suspect lines", redacted_lines=removed)
             continue
+        task_c, r1, _ = tc.sanitize(task)
+        text, r2, _ = tc.sanitize(text)
+        log.write("attempt", i=i, ok=True, attempt=text, redacted_lines=r1 + r2)
+        task = task_c
         act = teachers.active
         if not act:
             break
@@ -330,12 +350,12 @@ def run_train(root, tasks, teachers, log, dry_run, save_lessons=True):
                 log.write("grade", i=i, teacher=t, score=None, error="unparsable", raw=out[:2000])
                 continue
             scores[t].append(g["score"])
-            proposals += [(t, x) for x in g["lessons"] if not tc.has_secret_shape(x)]
+            proposals += [(t, x) for x in g["lessons"] if not tc.has_secret_shape(x)]   # lines with secrets never become lessons
             log.write("grade", i=i, teacher=t, score=g["score"], corrections=g["corrections"], lessons=g["lessons"])
     used = {t: v for t, v in scores.items() if v}
     overall = mean(s for v in used.values() for s in v)
     summary = {"teacher_means": {t: mean(v) for t, v in used.items()}, "overall": overall,
-               "dropped": dict(teachers.dropped), "proposals": len(proposals), "lessons": [], "saved": 0}
+               "dropped": dict(teachers.dropped), "redacted_lines": teachers.redacted, "proposals": len(proposals), "lessons": [], "saved": 0}
     if not used:
         return summary
     if save_lessons and proposals:
@@ -525,10 +545,12 @@ def do_train(root, args, auto=False):
     if tc.local_models() is None:
         note(f"trio train: no local model answering at {tc.local_url()} (start Ollama, or set TEAM_LOCAL_URL)")
         return 1
+    note("trio train: " + tc.TRAIN_NOTICE.format(teachers=", ".join(names)))     # before any cloud call
     teachers = Teachers(names, tc_timeout())
     run_id = time.strftime("%Y%m%d-%H%M%S") + f"{int(time.time() * 1000) % 1000:03d}"
     slug = tc.project_slug(root)
     replay_of, before = None, None
+    excerpt_stats, task_removed = {}, []
     tasks = []
     if args.replay:
         prev = find_run(root, args.replay)
@@ -536,7 +558,7 @@ def do_train(root, args, auto=False):
             note(f"trio train: no earlier run matches '{args.replay}'")
             return 1
         recs = read_log(prev)
-        tasks = [r["task"] for r in recs if r.get("type") == "task" and r.get("task") and not tc.guard_outbound(r["task"])]
+        tasks = [r["task"] for r in recs if r.get("type") == "task" and r.get("task")]
         summ = [r for r in recs if r.get("type") == "summary"]
         before = summ[-1] if summ else {}
         if before.get("overall") is None:
@@ -552,7 +574,7 @@ def do_train(root, args, auto=False):
         except OSError as e:
             note(f"trio train: cannot read {args.task_file}: {e}")
             return 1
-        tasks = [t for t in tasks if not tc.has_secret_shape(t)][:args.tasks or 50]
+        tasks = tasks[:args.tasks or 50]
     else:
         if not tc.is_git_repo(root):
             note("trio train: run it inside a git repo (or pass --task-file)")
@@ -562,13 +584,22 @@ def do_train(root, args, auto=False):
         if not files:
             note("trio train: no shareable text files in this repo")
             return 1
-        prompt = task_prompt(root, files, n)
+        prompt = task_prompt(root, files, n, excerpt_stats)
         for t in names:
             out, e = teachers.call(t, prompt)
             tasks = parse_tasks(out, n) if out else []
             if tasks:
                 break
             teachers.drop(t, e or "returned no usable tasks")
+    cleaned = []
+    for t in tasks:                       # every task source (teacher, file, replay) gets the same treatment
+        c, removed = clean_task(t)
+        if c is None:
+            note("  one task dropped: more than a third of it looked like secrets")
+        else:
+            cleaned.append(c)
+            task_removed.append(removed)
+    tasks = cleaned
     if not tasks:
         note("trio train: no tasks to practise on")
         return 1
@@ -576,11 +607,10 @@ def do_train(root, args, auto=False):
     log = Log(log_path, run_id)
     try:
         log.write("start", project=Path(root).name, model=tc.local_model(), teachers=names,
-                  dry_run=args.dry_run, replay=replay_of)
+                  dry_run=args.dry_run, replay=replay_of,
+                  excerpt_lines_removed=excerpt_stats.get("removed", 0))
         for i, t in enumerate(tasks):
-            log.write("task", i=i, task=t)
-        note("trio train: short excerpts of this repo's tracked text files (never secret-looking ones) are sent "
-             f"to: {', '.join(names)}")
+            log.write("task", i=i, task=t, redacted_lines=task_removed[i])
         note(f"trio train: {len(tasks)} task(s), teachers {', '.join(names)}"
              + ("  [dry run]" if args.dry_run else ""))
         summary = run_train(root, tasks, teachers, log, args.dry_run, save_lessons=not replay_of)

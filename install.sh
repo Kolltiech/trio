@@ -18,7 +18,10 @@ main() {
     src="${XDG_DATA_HOME:-$HOME/.local/share}/trio/repo"
     if [ -d "$src/.git" ]; then
       echo "updating $src"
-      git -C "$src" pull --ff-only -q
+      git -C "$src" fetch -q --tags origin
+      if [ -z "${TRIO_REPO_REF:-}" ] && git -C "$src" symbolic-ref -q HEAD >/dev/null 2>&1; then
+        git -C "$src" pull --ff-only -q
+      fi
     else
       echo "cloning $URL into $src"
       mkdir -p "$(dirname "$src")"

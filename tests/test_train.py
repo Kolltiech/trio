@@ -68,37 +68,86 @@ class SecretFilterTests(IsolatedCase):
         self.assertFalse(tc.has_secret_shape("def add(a, b): return a + b"))
 
 
-SECRET_POSITIVES = [
-    'DB_PASSWORD = "hunter2hunter2"', 'STRIPE_API_KEY = "abcd1234efgh"', 'client_secret: "s3cr3tvalue99"',
-    "SECRET_KEY='Zx9!kd8sl2mm'", "export API_KEY=abc123def456ghi", '{"api_key": "AbCd1234EfGh"}',
-    'apiKey: "AbCd1234EfGh"', "api_key: abc123def456ghi", 'DATABASE_URL = "postgres://user:pass@db.example.com/app"',
-    "redis://:s3cretpw@cache:6379", "Authorization: Bearer abcdefghijklmnopqrstuvwx",
-    "-----BEGIN OPENSSH PRIVATE KEY-----", "key = sk-abcdefghijklmnopqrstuvwxyz", "sk_live_abcdefghijklmnop12",
-    "ghp_" + "a" * 36, "github_pat_" + "A1b2" * 8, "xoxb-1234567890-abcdefghij", "AKIAABCDEFGHIJKLMNOP",
-    "AIza" + "a" * 35, "eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxMjM0NTY3ODkwIn0.sig", "mySecretToken = 'Abc12345Xyz!'",
-    "auth-token: \"tok_Live9988776655\"", "private_key = 'AAAA1111BBBB2222'",
+from secret_corpus import POSITIVES, NEGATIVES, SECOND_BATCH
+
+TYPED_DECLARATIONS = [
+    'let secret: String = "0123456789abcdef"', 'val password: String = "Passw0rd!2024"',
+    'API_KEY: str = "Tr0ub4dor&3xx"', 'const token: string = "abcDEF0123456789"',
+    'secret: password = "abc1234567"', 'TASKSECRET: DB_PASSWORD = "PLANTEDtaskfile0123"',
 ]
-SECRET_NEGATIVES = [
+ORDINARY_NEGATIVES = [
     "password_field = get_input()", "token_count = 5", "if key in cache:", "def check_password(user, password):",
     'password = request.form["password"]', 'api_key = os.environ["API_KEY"]', "secret = None", "max_tokens = 4096",
-    "auth_token = get_token(user)", '"password": "Enter your password"', "PASSWORD_MIN_LENGTH = 12",
-    "token = tokens[i]", 'password_field = "password_field"', "token_count_total = 1234567890",
-    "tokenizer = Tokenizer(vocab)", "for token in tokens:", "secret_manager = SecretManager()",
-    "api_key = None  # set later", "password: ${DB_PASSWORD}", "git clone https://github.com/org/repo",
-    "url = 'http://localhost:8080/path'", "def add(a, b): return a + b",
+    "auth_token = get_token(user)", "PASSWORD_MIN_LENGTH = 12", "token = tokens[i]",
+    "token_count_total = 1234567890", "tokenizer = Tokenizer(vocab)", "for token in tokens:",
+    "secret_manager = SecretManager()", "api_key = None  # set later", "password: ${DB_PASSWORD}",
+    "git clone https://github.com/org/repo", "url = 'http://localhost:8080/path'", "def add(a, b): return a + b",
 ]
 
 
 class SecretDetectorTests(unittest.TestCase):
-    def test_positives(self):
-        for t in SECRET_POSITIVES:
-            self.assertTrue(tc.has_secret_shape(t), t)
-            self.assertIsNotNone(tc.guard_outbound("some code\n" + t + "\nmore"), t)
+    def test_reviewer_corpus_positives_are_all_caught(self):
+        missed = [p for p in POSITIVES + SECOND_BATCH + TYPED_DECLARATIONS if not tc.has_secret_shape(p)]
+        self.assertEqual(missed, [])
+        self.assertGreaterEqual(len(POSITIVES + SECOND_BATCH), 180)
 
-    def test_ordinary_code_is_not_flagged(self):
-        for t in SECRET_NEGATIVES:
-            self.assertFalse(tc.has_secret_shape(t), t)
-        self.assertIsNone(tc.guard_outbound("\n".join(SECRET_NEGATIVES)))
+    def test_authorization_header_in_a_dict_is_removed(self):
+        for line in ('"Authorization": "Bearer Xk29fj3nQabcdef"',
+                     'headers = {"Authorization": "Basic dXNlcjpYazI5ZmozblE="}',
+                     "'Authorization': 'Bearer Xk29fj3nQabcdef'",
+                     'Authorization: Bearer Xk29fj3nQabcdef'):
+            clean, removed, _ = tc.sanitize("x = 1\n" + line + "\ny = 2")
+            self.assertEqual(removed, 1, line)
+            self.assertNotIn("Xk29", clean, line)
+            self.assertNotIn("dXNlcjpY", clean, line)
+        for line in ('headers = {"Authorization": "Bearer " + token}',
+                     'headers["Authorization"] = f"Bearer ${TOKEN}"'):
+            self.assertEqual(tc.sanitize(line)[1], 0, line)
+
+    def test_every_positive_is_removed_by_sanitize(self):
+        for p in POSITIVES + SECOND_BATCH + TYPED_DECLARATIONS:
+            clean, removed, _ = tc.sanitize("def f():\n    pass\n" + p + "\nreturn 1")
+            self.assertGreaterEqual(removed, 1, p)
+            for secret in ("hunter2", "Summer2024", "Passw0rd", "PLANTED", "0123456789abcdef"):
+                if secret in p:
+                    self.assertNotIn(secret, clean, p)
+
+    def test_ordinary_code_is_mostly_untouched_and_never_drops_a_task(self):
+        fp = [n for n in NEGATIVES + ORDINARY_NEGATIVES if tc.has_secret_shape(n)]
+        rate = len(fp) / len(NEGATIVES + ORDINARY_NEGATIVES)
+        self.assertLessEqual(rate, 0.05, fp)                        # redacting a harmless line is acceptable, but rare
+        for batch in (NEGATIVES, ORDINARY_NEGATIVES):
+            clean, removed, total = tc.sanitize("\n".join(batch))
+            self.assertFalse(tc.too_redacted(removed, total))
+        self.assertIsNone(tc.guard_outbound("\n".join(NEGATIVES + ORDINARY_NEGATIVES)))
+
+    def test_sanitize_replaces_the_whole_line_and_is_idempotent(self):
+        text = "a = 1\nDB_PASSWORD = 'hunter2hunter2'\nb = 2\nc = 3"
+        clean, removed, total = tc.sanitize(text)
+        self.assertEqual(clean, "a = 1\n" + tc.REDACTION_MARK + "\nb = 2\nc = 3")
+        self.assertEqual((removed, total), (1, 4))
+        self.assertEqual(tc.sanitize(clean)[0], clean)
+
+    def test_pem_block_and_yaml_block_scalar_are_removed_whole(self):
+        pem = "x = 1\n-----BEGIN RSA PRIVATE KEY-----\nMIIEabc\nDEFghi\n-----END RSA PRIVATE KEY-----\ny = 2"
+        clean, removed, _ = tc.sanitize(pem)
+        self.assertNotIn("MIIE", clean)
+        self.assertEqual(removed, 4)
+        clean, removed, _ = tc.sanitize("password: |\n  hunter2hunter2\nother: 1")
+        self.assertNotIn("hunter2", clean)
+        self.assertIn("other: 1", clean)
+
+    def test_task_is_dropped_only_when_more_than_a_third_is_removed(self):
+        keep = "\n".join(["x = 1", "y = 2", 'PASSWORD = "hunter2hunter2"', "z = 3", "w = 4", "v = 5"])
+        self.assertIsNotNone(tt.clean_task(keep)[0])
+        self.assertEqual(tt.clean_task(keep)[1], 1)
+        drop = "\n".join(['PASSWORD = "hunter2hunter2"', 'API_KEY = "abcd1234efgh"', "x = 1"])
+        self.assertIsNone(tt.clean_task(drop)[0])
+
+    def test_notice_text_is_honest(self):
+        n = tc.TRAIN_NOTICE.format(teachers="grok, gemini")
+        for needle in ("grok, gemini", "best-effort", "live secrets", "excerpts"):
+            self.assertIn(needle, n)
 
 
 class OutboundGuardTests(IsolatedCase):
@@ -148,10 +197,53 @@ class OutboundGuardTests(IsolatedCase):
         for n in ("id_rsa", "id_ed25519.pub", "a/b/.npmrc", ".netrc", ".pypirc", "x.pfx", "x.jks", "api.token", "my_secret_notes.md"):
             self.assertTrue(tc.is_secret_file(n), n)
 
-    def test_prompt_with_secret_in_consolidation_is_refused(self):
+    def test_consolidation_input_is_redacted_before_sending(self):
+        os.environ["STUB_PROMPT_LOG"] = str(self.tmp / "prompts.log")
         t = tt.Teachers(["gemini"])
-        out, err = t.call("gemini", tt.consolidate_prompt([("grok", 'use password = "Abcd1234efgh"')], ""))
-        self.assertTrue(err.startswith("blocked:"))
+        props = [("grok", "Prefer small functions"), ("grok", "Handle empty input"), ("gemini", "Name things well"),
+                 ("gemini", 'use password = "Abcd1234efgh" here')]
+        out, err = t.call("gemini", tt.consolidate_prompt(props, "- an old lesson\n- another old lesson"))
+        self.assertEqual(err, "")
+        sent = (self.tmp / "prompts.log").read_text()
+        self.assertNotIn("Abcd1234efgh", sent)
+        self.assertIn(tc.REDACTION_MARK, sent)
+        self.assertEqual(t.redacted, 1)
+
+    def test_task_with_a_secret_line_is_sent_redacted_and_logged_by_count_only(self):
+        os.environ["STUB_PROMPT_LOG"] = str(self.tmp / "prompts.log")
+        fake = FakeOllama(reply="my attempt")
+        self.addCleanup(fake.close)
+        os.environ.update(TEAM_LOCAL_URL=fake.url, TEAM_LOCAL_MODEL="m")
+        tasks = self.tmp / "t.txt"
+        tasks.write_text("[\"Review this config loader:\\nimport os\\nDB_PASSWORD = 'hunter2hunter2'\\n"
+                         "def load():\\n    return os.environ\\n\\n# done\\nx = 1\\ny = 2\\nz = 3\"]")
+        r = self.run_script("trio-train", "--task-file", str(tasks), "--dry-run", "--teachers", "grok",
+                            cwd=self.git_repo(), timeout=60)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        sent = (self.tmp / "prompts.log").read_text()
+        self.assertNotIn("hunter2", sent)
+        self.assertIn(tc.REDACTION_MARK, sent)
+        log = next((tc.data_home() / "train" / "runs").glob("*.jsonl")).read_text()
+        self.assertNotIn("hunter2", log)
+        recs = [json.loads(x) for x in log.splitlines()]
+        self.assertEqual([x["redacted_lines"] for x in recs if x["type"] == "task"], [1])
+
+    def test_consent_notice_is_printed_before_the_first_cloud_call(self):
+        fake = FakeOllama(reply="a")
+        self.addCleanup(fake.close)
+        os.environ.update(TEAM_LOCAL_URL=fake.url, TEAM_LOCAL_MODEL="m")
+        errfile = self.tmp / "err.txt"
+        os.environ["STUB_ERRFILE"] = str(errfile)
+        repo = self.git_repo()
+        import subprocess, sys
+        from helpers import BIN
+        with open(errfile, "w") as ef:
+            r = subprocess.run([sys.executable, str(BIN / "trio-train"), "--tasks", "1", "--dry-run", "--teachers", "grok"],
+                               cwd=repo, stderr=ef, stdout=subprocess.PIPE, text=True, env=dict(os.environ), timeout=60)
+        self.assertEqual(r.returncode, 0)
+        marks = [l for l in (self.tmp / "stub.log").read_text().splitlines() if l.startswith("NOTICE_BEFORE_CALL")]
+        self.assertTrue(marks)
+        self.assertEqual(set(marks), {"NOTICE_BEFORE_CALL=1"})        # every cloud call came after the notice
 
 
 class PermissionTests(IsolatedCase):

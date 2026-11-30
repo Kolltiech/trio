@@ -28,6 +28,10 @@ MCP_HELP = """To let your other agents call trio as tools (MCP server `trio-mcp`
   Codex         codex mcp add trio -- trio-mcp"""
 
 
+def existing_train_value():
+    return tc.load_config().get("TRIO_TRAIN")
+
+
 def report(d, out=sys.stdout):
     t, models = d["tools"], d["models"]
     ok_cloud = [c for c in tc.CLOUD_CLIS if t[c]]
@@ -35,6 +39,9 @@ def report(d, out=sys.stdout):
         print(f"  {'ok     ' if t[c] else 'missing'}  {c:<7} {t[c] or tc.INSTALL_HINTS[c]}", file=out)
     print(f"  {'ok     ' if t['tmux'] else 'missing'}  tmux    {t['tmux'] or tc.INSTALL_HINTS['tmux']}", file=out)
     print(f"  {'ok     ' if t['git'] else 'missing'}  git     {t['git'] or tc.INSTALL_HINTS['git']}", file=out)
+    tt = existing_train_value()
+    if tt not in (None, "0", "1"):
+        print(f"  warning: TRIO_TRAIN={tt} in the config is ignored; use 1 (agree) or 0", file=out)
     for cli, (state, detail) in trio_status.report_all().items():
         if state != "not installed":
             label = {"on": "on", "off": "off", "left alone": "own setting"}.get(state, state)
@@ -125,10 +132,10 @@ def main(argv=None):
         new_default("TRIO_TEACHERS", teachers_default)
     if models or "TEAM_LOCAL_MODEL" in existing:
         if "--train" in argv:
+            print("     " + tc.TRAIN_NOTICE.format(teachers=teachers_default or "your cloud CLIs"))
             new["TRIO_TRAIN"] = "1"
         elif interactive:
-            print(f"     Training sends short excerpts of a repo's tracked text files (never secret-looking ones) "
-                  f"to {teachers_default or 'your cloud CLIs'}, on your own subscriptions.")
+            print("     " + tc.TRAIN_NOTICE.format(teachers=teachers_default or "your cloud CLIs"))
             ans = ask("3/4  Let trio train the local model in the background when a session starts?",
                       "y" if existing.get("TRIO_TRAIN") == "1" else "n", True)
             new["TRIO_TRAIN"] = "1" if ans.lower().startswith("y") else "0"

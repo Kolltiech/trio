@@ -35,6 +35,18 @@ class SetupTests(IsolatedCase):
         r = self.run_script("trio-setup", "--yes", stdin="")           # a later --yes keeps it
         self.assertIn("TRIO_TRAIN=1", self.cfg_text())
 
+    def test_train_flag_prints_the_notice_before_saving(self):
+        r = self.run_script("trio-setup", "--yes", "--train", stdin="")
+        self.assertIn("best-effort", r.stdout)
+        self.assertIn("excerpts", r.stdout)
+        self.assertLess(r.stdout.index("excerpts"), r.stdout.index("saved "))
+
+    def test_doctor_warns_about_a_train_value_that_is_not_0_or_1(self):
+        (self.cfg / "trio").mkdir()
+        (self.cfg / "trio" / "config").write_text("TRIO_TRAIN=yes\n")
+        r = self.run_script("trio-setup", "--check", stdin="")
+        self.assertIn("TRIO_TRAIN=yes", r.stdout)
+
     def test_at_most_four_questions(self):
         r = self.run_script("trio-setup", "--yes", stdin="")
         import re

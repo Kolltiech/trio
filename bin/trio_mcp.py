@@ -110,7 +110,11 @@ def start_dir():
 
 def allowed_roots():
     """Folders a tool call may run in: where the server was started, plus any in TRIO_REPOS / TRIO_MCP_ROOTS."""
-    roots = [start_dir()]
+    roots = []
+    start = start_dir()
+    extra = [os.path.realpath(os.path.expanduser(p.strip())) for p in os.environ.get("TRIO_MCP_ROOTS", "").split(":") if p.strip()]
+    if start not in ("/", os.path.realpath(os.path.expanduser("~"))) or start in extra:
+        roots.append(start)             # a start folder of / or $HOME is too broad unless TRIO_MCP_ROOTS names it
     for key in ("TRIO_REPOS", "TRIO_MCP_ROOTS"):
         for part in os.environ.get(key, "").split(":"):
             if part.strip():
@@ -128,7 +132,7 @@ def _inside(path, root):
 def _cwd(args):
     c = args.get("cwd")
     if c in (None, ""):
-        return start_dir(), None
+        c = start_dir()
     if not isinstance(c, str):
         return None, "`cwd` must be a string"
     real = os.path.realpath(os.path.expanduser(c))      # resolves symlinks and `..`

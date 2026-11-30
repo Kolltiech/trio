@@ -28,6 +28,15 @@ log = os.environ.get("STUB_LOG")
 if log:
     with open(log, "a") as fh:
         fh.write(name + " " + " ".join(argv) + "\\n")
+pl = os.environ.get("STUB_PROMPT_LOG")
+if pl:
+    with open(pl, "a") as fh:
+        fh.write("=== " + name + "\\n" + prompt + "\\n")
+ef = os.environ.get("STUB_ERRFILE")
+if ef and log:
+    seen = os.path.exists(ef) and "excerpts" in open(ef).read()
+    with open(log, "a") as fh:
+        fh.write("NOTICE_BEFORE_CALL=%d\\n" % seen)
 if mode == "flaky":
     cf = os.environ["STUB_COUNT"] + "." + name
     k = int(open(cf).read()) if os.path.exists(cf) else 0

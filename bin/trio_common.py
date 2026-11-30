@@ -285,60 +285,188 @@ CONFIG_LIKE_NAMES = ("config", "settings")
 
 _TOKEN_SHAPES = re.compile("|".join((
     r"-----BEGIN [A-Z ]*PRIVATE KEY-----",
-    r"\bAKIA[0-9A-Z]{16}\b",
+    r"\b(?:AKIA|ASIA)[0-9A-Z]{16}\b",
     r"\bgh[pousr]_[A-Za-z0-9]{30,}",
     r"\bgithub_pat_[A-Za-z0-9_]{20,}",
+    r"\bglpat-[A-Za-z0-9_-]{20,}",
+    r"\bnpm_[A-Za-z0-9]{30,}",
+    r"\bSG\.[A-Za-z0-9_-]{16,}\.[A-Za-z0-9_-]{16,}",
+    r"\bhf_[A-Za-z0-9]{30,}",
+    r"\bya29\.[A-Za-z0-9_-]{20,}",
+    r"\bshpat_[A-Za-z0-9]{20,}",
+    r"\bdop_v1_[A-Za-z0-9]{20,}",
     r"\bsk-[A-Za-z0-9_-]{20,}",
-    r"\bsk_(?:live|test)_[A-Za-z0-9]{16,}",
+    r"\b[sr]k_(?:live|test)_[A-Za-z0-9]{16,}",
     r"\bxox[baprs]-[A-Za-z0-9-]{10,}",
+    r"hooks\.slack\.com/services/[A-Za-z0-9/]{20,}",
     r"\bAIza[0-9A-Za-z_-]{35}",
     r"\beyJ[A-Za-z0-9_-]{10,}\.eyJ[A-Za-z0-9_-]{10,}",
+    r"(?i:\bAccountKey=[A-Za-z0-9+/]{30,})",
+    r"(?i:\bauthorization[\"']?\s*[:=]\s*[\(\"']*(?:basic|bearer|token)\s+[A-Za-z0-9._~+/=-]{8,})",
     r"(?i:\bbearer\s+[A-Za-z0-9._~+/=-]{20,})",
+    r"(?i:\b(?:mysql|mysqldump|mysqladmin)\b[^\n]*\s-p\S{3,})",
     r"[A-Za-z][A-Za-z0-9+.-]*://[^/\s:@]*:[^/\s@]{3,}@",      # scheme://user:pass@host
 )))
 
-# a variable/key name that mentions a secret, anywhere inside snake_case, kebab-case or camelCase, followed
-# by : or = and a value. Whether the value is a literal is decided by _literal_secret().
-_KV = re.compile(r"""(?P<key>[A-Za-z0-9_.\-]*(?:password|passwd|pwd|secret|token|api[_-]?key|private[_-]?key|"""
-                 r"""credential|access[_-]?key|auth[_-]?key)[A-Za-z0-9_.\-]*)["']?\s*[:=]\s*"""
-                 r"""(?P<val>"[^"\n]*"|'[^'\n]*'|[^\s,;)\]}]+)""", re.I)
+REDACTION_MARK = "[line removed by trio: possible secret]"
+MAX_REDACTED_FRACTION = 1 / 3
+
+# Words that make a name "secret-bearing" when they are a part of it in snake, kebab, camel or dotted names.
+_SECRET_WORDS = {"password", "passwd", "pwd", "pass", "passphrase", "secret", "token", "apikey", "credential",
+                 "credentials", "bearer", "signature", "dsn", "auth", "connstr", "connstring", "connectionstring"}
+_SECRET_SUFFIXES = ("password", "passwd", "secret", "token", "apikey", "passphrase", "credentials", "credential")
+_BENIGN_LAST = {"count", "len", "length", "size", "min", "max", "expiry", "expires", "ttl", "timeout", "limit",
+                "type", "name", "path", "url", "uri", "file", "dir", "field", "header", "endpoint"}
+_LOOKUP = re.compile(r"(?i)(environ|getenv|env|config|settings|input|prompt|getpass|vault|keychain|ssm|"
+                     r"get_?secret|secrets?\.get|\.get|request|params|args|headers?|argv)[A-Za-z_.]*\s*[\[(]\s*$")
+_QUOTED_PLACEHOLDER = re.compile(r"(?i)\{\{.*\}\}|\$\{[^}]*\}|<[^>]*>|your[_ -].*|x{3,}|\*{3,}|change[-_]?me")
+_SECRET_PAIRS = {("api", "key"), ("access", "key"), ("private", "key"), ("auth", "key"), ("secret", "key"),
+                 ("conn", "string"), ("conn", "str"), ("connection", "string"), ("connection", "str"),
+                 ("signing", "key"), ("encryption", "key")}
+_NAME = re.compile(r"[A-Za-z_][A-Za-z0-9_.\-]*")
+_WORD = re.compile(r"[A-Z]+(?![a-z])|[A-Z]?[a-z]+|[0-9]+")
+_QUOTED = re.compile(r"""(?:"([^"\n]{4,})"|'([^'\n]{4,})'|`([^`\n]{4,})`)""")
+_TYPEWORDS = {"str", "string", "int", "integer", "float", "double", "bool", "boolean", "bytes", "any", "object",
+              "number", "unknown", "void", "char", "long", "list", "dict", "set", "array", "optional", "final",
+              "val", "var", "let", "const", "private", "public", "static", "readonly"}
+_PLACEHOLDERS = {"none", "null", "nil", "true", "false", "undefined", "changeme", "change-me", "change_me",
+                 "todo", "tbd", "required", "optional"}
+_REFERENCE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*(?:\.[A-Za-z_][A-Za-z0-9_]*)+$")        # config.api_key
+_PLAIN_WORD = re.compile(r"^[A-Za-z_]+$")
 
 
-def _literal_secret(val):
-    quoted = len(val) >= 2 and val[0] in "\"'" and val[-1] == val[0]
-    v = val[1:-1] if quoted else val
-    if len(v) < (8 if quoted else 10) or re.search(r"\s", v):
+def _is_secret_name(name):
+    words = []
+    for seg in re.split(r"[_.\-]+", name):
+        words += [w.lower() for w in _WORD.findall(seg)]
+    if any(w in _SECRET_WORDS for w in words):
+        return True
+    if any(len(w) > 6 and w.endswith(_SECRET_SUFFIXES) for w in words):      # githubtoken, pgpassword
+        return True
+    return any(pair in _SECRET_PAIRS for pair in zip(words, words[1:]))
+
+
+def _placeholder(v):
+    low = v.lower().strip("\"'`")
+    return (not low or low in _PLACEHOLDERS or re.fullmatch(r"x{3,}|\*{3,}|\.{3,}|_+", low) is not None
+            or (low.startswith("your") and ("here" in low or "-" in low or "_" in low))
+            or v[0] in "$<%@{")
+
+
+def _rhs_is_literal(rest, spaced):
+    """`rest` starts at the separator (= or :). True when an unquoted right-hand side is a literal value."""
+    m = re.match(r"""^["'`\])]*\s*(?::[^=\n]*?(?<![=!<>:])=(?!=)|:=|=>|=|:)\s*(.*)$""", rest)
+    if not m:
         return False
-    if v[0] in "$<%{" or "(" in v or ")" in v:               # placeholders and calls, not literals
+    rhs = m.group(1).split("#")[0].split("//")[0].strip()
+    if not rhs:
         return False
-    has_digit, has_alpha = any(c.isdigit() for c in v), any(c.isalpha() for c in v)
-    if quoted:
-        return has_digit or any(c.isupper() for c in v) or any(c in "!@#$%^&*+/=~" for c in v) \
-            or (len(v) >= 20 and "_" not in v and "." not in v)
-    return has_digit and has_alpha and "_" not in v and "[" not in v and "." not in v
+    tok = re.split(r"[\s,;]", rhs, maxsplit=1)[0]
+    if not tok or _placeholder(tok) or "(" in tok or tok[0] in "\"'`":   # quoted values: handled by the quote rule
+        return False
+    if tok.startswith(("[", "{")) or "[" in tok or tok.endswith((")", "]")):
+        return False
+    if tok.lower().strip(",;") in _TYPEWORDS:
+        return False
+    if _REFERENCE.match(tok) and not any(c.isdigit() for c in tok):
+        return False                                           # config.api_key, process.env.TOKEN, os.environ
+    if _PLAIN_WORD.match(tok) and spaced and "=" in rest[:rest.find(tok) + 1] and ":" not in rest[:rest.find(tok)]:
+        return False                                           # `x = other_variable` in code
+    return True
+
+
+def line_is_secret(line):
+    """The blunt rule. A line is suspect when a secret-bearing name is followed on the same line by a quoted
+    literal of 4+ characters, or by an unquoted literal right-hand side; or when it holds a known token shape."""
+    if _TOKEN_SHAPES.search(line):
+        return True
+    for q in _QUOTED.finditer(line):                           # long opaque quoted string, whatever its name
+        v = q.group(1) or q.group(2) or q.group(3)
+        if len(v) >= 40 and not re.search(r"\s|://", v) and not v.startswith(("/", ".", "#")) \
+                and not re.fullmatch(r"[0-9a-f]{40}|[0-9a-f]{64}", v):
+            return True
+    for m in _NAME.finditer(line):
+        name = m.group(0)
+        if not _is_secret_name(name):
+            continue
+        rest = line[m.end():]
+        words = [w.lower() for seg in re.split(r"[_.\-]+", name) for w in _WORD.findall(seg)]
+        if bool(words) and words[-1] in _BENIGN_LAST:               # token_count = 0, TOKEN_URL = "https://..."
+            continue
+        benign = False
+        for q in _QUOTED.finditer(rest):
+            v = q.group(1) or q.group(2) or q.group(3)
+            if benign or _LOOKUP.search(rest[:q.start()]) or _QUOTED_PLACEHOLDER.fullmatch(v):
+                continue                                              # reads from env/config, or a placeholder
+            return True
+        if re.match(r"""^["'`\])]*\s*(?:==|!=|<=|>=)""", rest):      # a comparison, not an assignment
+            continue
+        if benign and _rhs_is_literal(rest, False) and re.match(r"""^["'`\])]*\s*[:=]+\s*(?:\d+|[A-Z][A-Za-z]*)\b""", rest):
+            continue
+        spaced = bool(re.match(r"""^["'`]?\s+[=:]|^["'`]?[=:]\s""", rest)) and " = " in line
+        if _rhs_is_literal(rest, spaced):
+            return True
+    return False
+
+
+def sanitize(text):
+    """Remove every suspect line. Returns (clean_text, removed_count, total_nonblank_lines). PEM private key
+    blocks are removed whole. Idempotent."""
+    out, removed, total, in_pem = [], 0, 0, False
+    lines = (text or "").split("\n")
+    skip_next = False
+    for line in lines:
+        if not line.strip():
+            out.append(line)
+            continue
+        total += 1
+        if in_pem:
+            removed += 1
+            if "-----END" in line:
+                in_pem = False
+            continue
+        if line.strip() == REDACTION_MARK:
+            out.append(line)
+            removed += 1
+            continue
+        bad = skip_next or line_is_secret(line)
+        skip_next = False
+        if bad:
+            removed += 1
+            out.append(REDACTION_MARK)
+            if re.search(r"-----BEGIN [A-Z ]*PRIVATE KEY-----", line) and "-----END" not in line:
+                in_pem = True
+            elif re.search(r"[:=]\s*[|>][-+]?\s*$", line):     # YAML block scalar: the value is on the next line
+                skip_next = True
+            continue
+        out.append(line)
+    return "\n".join(out), removed, total
+
+
+def too_redacted(removed, total):
+    return total > 0 and removed / total > MAX_REDACTED_FRACTION
 
 
 def find_secret(text):
-    """Why `text` looks like it holds a credential, or None. A line that only names a variable
-    (`password_field = get_input()`, `token_count = 0`) does not count: a literal value must follow."""
-    text = text or ""
-    m = _TOKEN_SHAPES.search(text)
-    if m:
-        return "token or credential pattern"
-    for m in _KV.finditer(text):
-        if _literal_secret(m.group("val")):
-            return f"literal value assigned to '{m.group('key')}'"
-    return None
+    clean, removed, _ = sanitize(text)
+    return "suspect line(s) found" if removed else None
 
 
 def has_secret_shape(text):
-    return find_secret(text) is not None
+    return any(line_is_secret(l) for l in (text or "").split("\n"))
 
 
 def guard_outbound(text):
-    """The one check every text bound for a cloud CLI in training passes through. Returns a reason to
-    refuse sending, or None."""
-    return find_secret(text)
+    """Reason to refuse sending `text` at all (more than a third of it looked secret), else None. Prompts that
+    pass are still sent through sanitize() first."""
+    _, removed, total = sanitize(text)
+    return f"{removed} of {total} lines looked like secrets" if too_redacted(removed, total) else None
+
+
+TRAIN_NOTICE = ("Training sends short excerpts of this repo's tracked text files, the local model's answers and "
+                "your own practice tasks to: {teachers}, on your own subscriptions. Secret-named and config-like "
+                "files are skipped and lines that look like credentials are removed first, but this is best-effort "
+                "pattern matching: do not train in a repo whose tracked files contain live secrets.")
 
 
 def is_config_like(path):

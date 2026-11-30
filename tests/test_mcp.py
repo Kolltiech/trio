@@ -146,6 +146,18 @@ class McpTests(IsolatedCase):
         text, err = trio_mcp.call_tool("ask_claude", {"question": "q", "cwd": str(outside)})
         self.assertFalse(err, text)
 
+    def test_start_folder_of_home_or_root_is_too_broad_unless_listed(self):
+        del os.environ["TRIO_MCP_ROOTS"]
+        for broad in ("/", os.path.expanduser("~")):
+            trio_mcp.START_DIR = broad
+            text, err = trio_mcp.call_tool("ask_claude", {"question": "q"})
+            self.assertTrue(err, broad)
+            self.assertIn("outside the folders", text)
+        trio_mcp.START_DIR = os.path.expanduser("~")
+        os.environ["TRIO_MCP_ROOTS"] = os.path.expanduser("~")
+        self.assertFalse(trio_mcp.call_tool("ask_claude", {"question": "q"})[1])
+        self.addCleanup(setattr, trio_mcp, "START_DIR", None)
+
     def test_omitted_cwd_is_the_start_dir(self):
         trio_mcp.START_DIR = str(self.tmp)
         self.addCleanup(setattr, trio_mcp, "START_DIR", None)

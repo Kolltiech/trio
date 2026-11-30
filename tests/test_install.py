@@ -76,6 +76,17 @@ class InstallTests(IsolatedCase):
         self.assertIn("updating", r.stdout)
         self.assertIn("# updated", (prefix / "gask").read_text())
 
+    def test_pinned_ref_survives_a_second_piped_run(self):
+        origin = self.source_repo()
+        subprocess.run(["git", "-C", str(origin), "tag", "v1"], check=True)
+        prefix = self.tmp / "pin" / "bin"
+        env = dict(os.environ, TRIO_BIN_DIR=str(prefix), TRIO_REPO_URL=str(origin), TRIO_REPO_REF="v1")
+        script = (ROOT / "install.sh").read_text()
+        for _ in range(2):                                   # the clone is detached after the first run
+            r = subprocess.run(["sh"], input=script, capture_output=True, text=True, env=env, cwd=self.tmp, timeout=60)
+            self.assertEqual(r.returncode, 0, r.stderr + r.stdout)
+        self.check_installed(prefix)
+
     def test_installed_trio_subcommands_dispatch(self):
         prefix = self.tmp / "d" / "bin"
         env = dict(os.environ, TRIO_BIN_DIR=str(prefix))

@@ -1,0 +1,137 @@
+"""Test helpers: isolated environment, stub cloud CLIs, a fake Ollama endpoint. Standard library only."""
+import json
+import os
+import stat
+import subprocess
+import sys
+import tempfile
+import threading
+import unittest
+from http.server import BaseHTTPRequestHandler, HTTPServer
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parent.parent
+BIN = ROOT / "bin"
+sys.path.insert(0, str(BIN))
+
+STUB = '''#!{py}
+import os, sys, time
+name = os.path.basename(sys.argv[0])
+mode = os.environ.get("STUB_" + name.upper(), "ok")
+argv = sys.argv[1:]
+if "--prompt-file" in argv:
+    prompt = open(argv[argv.index("--prompt-file") + 1]).read()
+else:
+    prompt = sys.stdin.read()
+log = os.environ.get("STUB_LOG")
+if log:
+    with open(log, "a") as fh:
+        fh.write(name + " " + " ".join(argv) + "\\n")
+if mode == "fail":
+    sys.stderr.write("boom"); sys.exit(3)
+if mode == "sleep":
+    time.sleep(60)
+if mode == "garbage":
+    print("I refuse to follow the format"); sys.exit(0)
+if "practice tasks" in prompt:
+    print('["Write a function that adds two numbers.", "Explain what a null check is for."]')
+elif "Reply in EXACTLY this format" in prompt:
+    n = {{"gemini": 6, "grok": 8, "claude": 7}}.get(name, 5)
+    print("SCORE: %d/10\\nCORRECTIONS: be more careful\\nLESSONS:\\n- Prefer small pure functions\\n- Always handle empty input (%s)" % (n, name))
+elif "Merge the proposals" in prompt:
+    if mode == "many":
+        for i in range(9):
+            print("LESSON: Distinct lesson number %d about naming things well" % i)
+    else:
+        print("LESSON: Prefer small pure functions\\nLESSON: Always handle empty input before looping")
+else:
+    print("stub answer from " + name)
+'''
+
+
+def make_stubs(dirpath, names=("claude", "grok", "gemini")):
+    for n in names:
+        p = Path(dirpath) / n
+        p.write_text(STUB.format(py=sys.executable))
+        p.chmod(0o755)
+
+
+class FakeOllama:
+    """Serves /api/tags and /api/chat on 127.0.0.1:<free port>."""
+
+    def __init__(self, models=("fake-model:latest",), reply="local answer"):
+        self.models, self.reply, self.requests = list(models), reply, []
+        outer = self
+
+        class H(BaseHTTPRequestHandler):
+            def log_message(self, *a):
+                pass
+
+            def _send(self, obj):
+                b = json.dumps(obj).encode()
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(b)))
+                self.end_headers()
+                self.wfile.write(b)
+
+            def do_GET(self):
+                self._send({"models": [{"name": m} for m in outer.models]})
+
+            def do_POST(self):
+                body = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
+                outer.requests.append(body)
+                self._send({"message": {"role": "assistant", "content": outer.reply}})
+
+        self.server = HTTPServer(("127.0.0.1", 0), H)
+        self.url = f"http://127.0.0.1:{self.server.server_port}"
+        threading.Thread(target=self.server.serve_forever, daemon=True).start()
+
+    def close(self):
+        self.server.shutdown()
+        self.server.server_close()
+
+
+class IsolatedCase(unittest.TestCase):
+    """Fresh XDG dirs, a PATH holding only stub CLIs (+ system tools), no inherited trio settings."""
+    stubs = ("claude", "grok", "gemini")
+
+    def setUp(self):
+        self._tmp = tempfile.TemporaryDirectory()
+        self.tmp = Path(self._tmp.name).resolve()
+        self.cfg, self.data, self.stubdir = self.tmp / "cfg", self.tmp / "data", self.tmp / "stubs"
+        for d in (self.cfg, self.data, self.stubdir):
+            d.mkdir()
+        make_stubs(self.stubdir, self.stubs)
+        self._saved = dict(os.environ)
+        for k in list(os.environ):
+            if k.startswith(("TRIO_", "TEAM_", "GASK_", "XASK_", "LASK_", "STUB_")):
+                del os.environ[k]
+        os.environ["XDG_CONFIG_HOME"] = str(self.cfg)
+        os.environ["XDG_DATA_HOME"] = str(self.data)
+        os.environ["PATH"] = f"{self.stubdir}:/usr/bin:/bin"
+        os.environ["STUB_LOG"] = str(self.tmp / "stub.log")
+
+    def tearDown(self):
+        os.environ.clear()
+        os.environ.update(self._saved)
+        self._tmp.cleanup()
+
+    def git_repo(self, name="proj", files=None):
+        d = self.tmp / name
+        d.mkdir()
+        files = files or {"main.py": "def add(a, b):\n    return a + b\n", "README.md": "# demo\n"}
+        for f, c in files.items():
+            (d / f).parent.mkdir(parents=True, exist_ok=True)
+            (d / f).write_text(c)
+        g = lambda *a: subprocess.run(["git", "-C", str(d), *a], check=True, capture_output=True)
+        g("init", "-q")
+        g("add", "-f", ".")
+        g("-c", "user.name=t", "-c", "user.email=t@example.com", "commit", "-q", "-m", "init")
+        return d
+
+    def run_script(self, script, *args, cwd=None, stdin="", env=None, timeout=60):
+        e = dict(os.environ)
+        e.update(env or {})
+        return subprocess.run([sys.executable, str(BIN / script), *args], capture_output=True, text=True,
+                              input=stdin, cwd=cwd, env=e, timeout=timeout)

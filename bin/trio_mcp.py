@@ -42,7 +42,8 @@ TOOLS = {
     "ask_local": ("Ask the local model (Ollama) on this machine. Free and private to this machine, with this "
                   "project's learned lessons applied. Best for drafting text from supplied material, commit "
                   "messages, summaries and simple questions. It has no tools and cannot read files: put what "
-                  "it needs in `context`.", ASK_SCHEMA),
+                  "it needs in `context`. Do not send secrets, credentials, health data or customer data "
+                  "anyway: keep them out of prompts you hand to any tool.", ASK_SCHEMA),
     "team_plan": ("Show how `team` would route a task (kind, lead agent, reviewer) without running anything. "
                   "Use before team_run to see who would do the work." + PRIVACY,
                   {"type": "object", "properties": {

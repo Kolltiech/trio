@@ -7,7 +7,7 @@ import unittest
 from pathlib import Path
 from helpers import IsolatedCase, ROOT, BIN
 
-EXPECTED = ["agents", "team", "gask", "xask", "cask", "lask", "trio-statusline", "trio_status.py", "trio-setup", "trio-train", "trio-mcp",
+EXPECTED = ["agents", "team", "gask", "xask", "cask", "lask", "trio-statusline", "trio-layout", "trio_status.py", "trio-setup", "trio-train", "trio-mcp",
             "trio_common.py", "trio_setup.py", "trio_train.py", "trio_mcp.py", "trio_lask.py"]
 
 

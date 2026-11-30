@@ -1,0 +1,465 @@
+#!/usr/bin/env python3
+"""trio layout: put the agent panes where you want them, and keep them there.
+
+  trio layout                       show the current arrangement
+  trio layout "claude | codex grok | gemini local"
+                                    columns left to right, split by "|"; panes in a column top to bottom.
+                                    A width in percent is optional:  "claude=40 | codex grok=35 | gemini local"
+  trio swap claude codex            exchange two panes
+  trio save                         remember the arrangement as it is now (after dragging borders)
+  trio layout reset                 back to the built-in arrangement
+
+Names: claude, grok, codex, gemini, local (only those present in the session). The TEAM strip stays
+full width at the bottom; drag its border to change its height.
+
+The arrangement is saved in ${XDG_CONFIG_HOME:-~/.config}/trio/layout and used for every session.
+It is re-applied when the terminal is resized or re-attached, so panes keep their proportions.
+A border moved with a tmux resize is remembered automatically; `trio save` does it by hand.
+"""
+import json
+import os
+import shlex
+import subprocess
+import sys
+
+AGENTS = ("claude", "grok", "codex", "gemini", "local")
+TEAM_ROWS = 9
+WINDOW = "agents"
+
+
+def tmux(*args, check=False):
+    cmd = shlex.split(os.environ.get("TRIO_TMUX", "tmux")) + list(args)
+    out = subprocess.run(cmd, capture_output=True, text=True)
+    if check and out.returncode != 0:
+        raise RuntimeError(out.stderr.strip() or "tmux failed")
+    return out.stdout.rstrip("\n") if out.returncode == 0 else ""
+
+
+def layout_file():
+    base = os.environ.get("XDG_CONFIG_HOME") or os.path.join(os.path.expanduser("~"), ".config")
+    return os.path.join(base, "trio", "layout")
+
+
+# ---------- spec: {"columns": [{"width": pct, "panes": [{"role": r, "height": pct}]}], "team": rows} ----------
+
+def default_spec(roles):
+    roles = [r for r in AGENTS if r in roles]
+    if not roles:
+        return {"columns": [], "team": TEAM_ROWS}
+    lead = "claude" if "claude" in roles else roles[0]
+    rest = [r for r in roles if r != lead]
+    if not rest:
+        cols = [[lead]]
+    elif len(rest) <= 3:
+        cols = [[lead], rest]
+    else:
+        half = (len(rest) + 1) // 2
+        cols = [[lead], rest[:half], rest[half:]]
+    return normalise({"columns": [{"panes": [{"role": r} for r in c]} for c in cols], "team": TEAM_ROWS})
+
+
+def normalise(spec):
+    """Fill in missing sizes and make percentages add up to 100."""
+    cols = [c for c in spec.get("columns", []) if c.get("panes")]
+    n = len(cols)
+    if n:
+        given = [c.get("width") for c in cols]
+        if all(isinstance(w, (int, float)) and w > 0 for w in given):
+            total = sum(given)
+            widths = [w * 100.0 / total for w in given]
+        elif n == 1:
+            widths = [100.0]
+        else:
+            known = sum(w for w in given if isinstance(w, (int, float)) and w > 0)
+            missing = [i for i, w in enumerate(given) if not (isinstance(w, (int, float)) and w > 0)]
+            if known == 0:                      # nothing given: first column is the wide one
+                widths = [50.0] + [50.0 / (n - 1)] * (n - 1)
+            else:
+                share = max(5.0, (100.0 - known)) / len(missing)
+                widths = [share if i in missing else given[i] for i in range(n)]
+                total = sum(widths)
+                widths = [w * 100.0 / total for w in widths]
+        for c, w in zip(cols, widths):
+            c["width"] = round(w, 2)
+            hs = [p.get("height") for p in c["panes"]]
+            if all(isinstance(h, (int, float)) and h > 0 for h in hs):
+                total = sum(hs)
+                hs = [h * 100.0 / total for h in hs]
+            else:
+                hs = [100.0 / len(hs)] * len(hs)
+            for p, h in zip(c["panes"], hs):
+                p["height"] = round(h, 2)
+    team = spec.get("team", TEAM_ROWS)
+    if not isinstance(team, int) or team < 3:
+        team = TEAM_ROWS
+    return {"columns": cols, "team": team}
+
+
+def parse_spec(text, roles):
+    """'claude=40 | codex grok | gemini local' -> spec. Raises ValueError with a readable message."""
+    cols, seen = [], []
+    for chunk in text.split("|"):
+        width, names = None, []
+        for word in chunk.replace(",", " ").split():
+            if "=" in word:
+                word, _, pct = word.partition("=")
+                try:
+                    width = float(pct.rstrip("%"))
+                except ValueError:
+                    raise ValueError(f"'{pct}' is not a width in percent")
+                if not 5 <= width <= 95:
+                    raise ValueError("a column width must be between 5 and 95 percent")
+            word = word.strip().lower()
+            if word == "kai":
+                word = "local"
+            if not word:
+                continue
+            if word not in AGENTS:
+                raise ValueError(f"unknown pane '{word}' (use: {', '.join(AGENTS)})")
+            if word in seen:
+                raise ValueError(f"'{word}' is listed twice")
+            seen.append(word)
+            names.append(word)
+        if names:
+            col = {"panes": [{"role": r} for r in names]}
+            if width is not None:
+                col["width"] = width
+            cols.append(col)
+    if not cols:
+        raise ValueError("no panes named")
+    return reconcile(normalise({"columns": cols, "team": TEAM_ROWS}), roles)
+
+
+def reconcile(spec, roles):
+    """Fit a spec to the panes a session really has: drop absent ones, append unlisted ones."""
+    roles = [r for r in AGENTS if r in roles]
+    cols = []
+    for c in spec.get("columns", []):
+        panes = [dict(p) for p in c.get("panes", []) if p.get("role") in roles]
+        if panes:
+            cols.append({"width": c.get("width"), "panes": panes})
+    listed = [p["role"] for c in cols for p in c["panes"]]
+    extra = [r for r in roles if r not in listed]
+    if extra:
+        if cols:
+            cols[-1]["panes"] += [{"role": r} for r in extra]
+            for p in cols[-1]["panes"]:
+                p.pop("height", None)
+        else:
+            return default_spec(roles)
+    return normalise({"columns": cols, "team": spec.get("team", TEAM_ROWS)})
+
+
+def structure(spec):
+    return [[p["role"] for p in c["panes"]] for c in spec["columns"]]
+
+
+def describe(spec):
+    return " | ".join(" ".join(p["role"] for p in c["panes"]) + f"={c['width']:.0f}" for c in spec["columns"])
+
+
+def load_saved():
+    try:
+        with open(layout_file()) as f:
+            data = json.load(f)
+        if isinstance(data, dict) and isinstance(data.get("columns"), list):
+            return data
+    except (OSError, ValueError):
+        pass
+    return None
+
+
+def write_saved(spec):
+    path = layout_file()
+    os.makedirs(os.path.dirname(path), exist_ok=True)
+    tmp = f"{path}.{os.getpid()}.tmp"
+    with open(tmp, "w") as f:
+        json.dump(spec, f, indent=1)
+        f.write("\n")
+    os.replace(tmp, path)
+
+
+# ---------- the live session ----------
+
+def current_session():
+    if not os.environ.get("TMUX") and not os.environ.get("TRIO_TMUX"):
+        return ""
+    return tmux("display-message", "-p", "#{session_name}")
+
+
+def read_panes(session):
+    fmt = "#{pane_id}\t#{@role}\t#{@label}\t#{pane_left}\t#{pane_top}\t#{pane_width}\t#{pane_height}\t#{pane_active}"
+    out = tmux("list-panes", "-t", f"={session}:{WINDOW}", "-F", fmt)
+    panes = []
+    for line in out.splitlines():
+        parts = line.split("\t")
+        if len(parts) != 8:
+            continue
+        pid, role, label, left, top, width, height, active = parts
+        role = role.strip().lower()
+        if not role:                                  # sessions started before roles existed
+            first = label.strip().split(" ")[0].lower() if label.strip() else ""
+            role = first if first in AGENTS + ("team",) else ""
+        if role == "kai":
+            role = "local"
+        panes.append({"id": pid, "role": role, "left": int(left), "top": int(top),
+                      "width": int(width), "height": int(height), "active": active == "1"})
+    return panes
+
+
+def window_info(session):
+    out = tmux("display-message", "-p", "-t", f"={session}:{WINDOW}",
+               "#{window_width}\t#{window_height}\t#{window_zoomed_flag}")
+    parts = out.split("\t")
+    if len(parts) != 3:
+        return None
+    return {"width": int(parts[0]), "height": int(parts[1]), "zoomed": parts[2] == "1"}
+
+
+def observed(panes, win):
+    """The arrangement on screen as a spec, or None if it is not columns over a full-width team strip."""
+    team = [p for p in panes if p["role"] == "team"]
+    agents = [p for p in panes if p["role"] in AGENTS]
+    if not agents or len(agents) + len(team) != len(panes):
+        return None
+    if len({p["role"] for p in agents}) != len(agents) or len(team) > 1:
+        return None
+    if team:
+        t = team[0]
+        if t["width"] != win["width"] or any(p["top"] >= t["top"] for p in agents):
+            return None
+    by_left = {}
+    for p in agents:
+        by_left.setdefault(p["left"], []).append(p)
+    cols = []
+    for left in sorted(by_left):
+        stack = sorted(by_left[left], key=lambda p: p["top"])
+        if len({p["width"] for p in stack}) != 1:
+            return None
+        cols.append(stack)
+    tops = {c[0]["top"] for c in cols}
+    if len(tops) != 1:
+        return None
+    total_w = sum(c[0]["width"] for c in cols)
+    spec = {"columns": [], "team": team[0]["height"] if team else TEAM_ROWS}
+    for c in cols:
+        total_h = sum(p["height"] for p in c)
+        spec["columns"].append({
+            "width": round(c[0]["width"] * 100.0 / total_w, 2),
+            "panes": [{"role": p["role"], "height": round(p["height"] * 100.0 / total_h, 2)} for p in c],
+        })
+    return spec
+
+
+def close_enough(a, b):
+    if a is None or b is None or structure(a) != structure(b) or a.get("team") != b.get("team"):
+        return False
+    for ca, cb in zip(a["columns"], b["columns"]):
+        if abs(ca["width"] - cb["width"]) > 2.5:
+            return False
+        for pa, pb in zip(ca["panes"], cb["panes"]):
+            if abs(pa["height"] - pb["height"]) > 4.0:
+                return False
+    return True
+
+
+def restructure(session, spec, panes):
+    """Rebuild the pane tree as columns: everything side by side, order it, stack, then the team strip."""
+    target = f"={session}:{WINDOW}"
+    ids = {p["role"]: p["id"] for p in panes}
+    tmux("select-layout", "-t", target, "even-horizontal")
+    heads = [c["panes"][0]["role"] for c in spec["columns"]]
+    for i, role in enumerate(heads):                  # put the column heads first, left to right
+        row = sorted(read_panes(session), key=lambda p: p["left"])
+        if row[i]["role"] != role:
+            tmux("swap-pane", "-d", "-s", ids[role], "-t", row[i]["id"])
+    for c in spec["columns"]:
+        above = ids[c["panes"][0]["role"]]
+        for p in c["panes"][1:]:
+            tmux("join-pane", "-d", "-v", "-s", ids[p["role"]], "-t", above)
+            above = ids[p["role"]]
+    if "team" in ids and heads:
+        tmux("join-pane", "-d", "-v", "-f", "-s", ids["team"], "-t", ids[heads[0]])
+
+
+def apply_sizes(session, spec):
+    panes = read_panes(session)
+    ids = {p["role"]: p["id"] for p in panes}
+    if "team" in ids:
+        tmux("resize-pane", "-t", ids["team"], "-y", str(spec["team"]))
+    for _ in range(2):                                # a second pass settles rounding from the first
+        geo = {p["role"]: p for p in read_panes(session)}
+        cols = spec["columns"]
+        total_w = sum(geo[c["panes"][0]["role"]]["width"] for c in cols)
+        for c in cols[:-1]:
+            want = max(10, round(total_w * c["width"] / 100.0))
+            tmux("resize-pane", "-t", ids[c["panes"][0]["role"]], "-x", str(want))
+        geo = {p["role"]: p for p in read_panes(session)}
+        for c in cols:
+            total_h = sum(geo[p["role"]]["height"] for p in c["panes"])
+            for p in c["panes"][:-1]:
+                want = max(3, round(total_h * p["height"] / 100.0))
+                tmux("resize-pane", "-t", ids[p["role"]], "-y", str(want))
+
+
+def ensure_hooks(session):
+    me = shlex.quote(os.path.realpath(sys.argv[0]))
+    prefix = ""
+    if os.environ.get("TRIO_TMUX"):
+        prefix += "TRIO_TMUX=" + shlex.quote(os.environ["TRIO_TMUX"]) + " "
+    if os.environ.get("XDG_CONFIG_HOME"):
+        prefix += "XDG_CONFIG_HOME=" + shlex.quote(os.environ["XDG_CONFIG_HOME"]) + " "
+    s = shlex.quote(session)
+    fit = f"run-shell -b \"{prefix}{me} apply -q -t {s}\""
+    keep = f"run-shell -b \"{prefix}{me} save -q --auto -t {s}\""
+    for hook, cmd in (("client-resized", fit), ("client-attached", fit), ("after-resize-pane", keep)):
+        tmux("set-hook", "-t", f"={session}:", hook, cmd)
+
+
+def apply(session, spec=None, quiet=False):
+    win = window_info(session)
+    panes = read_panes(session)
+    if not win or not panes:
+        if not quiet:
+            print(f"trio layout: no trio session called '{session}'", file=sys.stderr)
+        return 1
+    ensure_hooks(session)
+    if win["zoomed"]:                                 # resizing would un-zoom the pane you are reading
+        return 0
+    roles = [p["role"] for p in panes if p["role"] in AGENTS]
+    if not roles or any(not p["role"] for p in panes):
+        if not quiet:
+            print("trio layout: this window has panes trio does not know; leaving it alone", file=sys.stderr)
+        return 1
+    if spec is None:
+        saved = load_saved()
+        spec = reconcile(saved, roles) if saved else default_spec(roles)
+    else:
+        spec = reconcile(spec, roles)
+    active = next((p["id"] for p in panes if p["active"]), None)
+    tmux("set-option", "-t", f"={session}:", "@trio_busy", "1")
+    try:
+        now = observed(panes, win)
+        if now is None or structure(now) != structure(spec):
+            restructure(session, spec, panes)
+        apply_sizes(session, spec)
+        if active:
+            tmux("select-pane", "-t", active)
+    finally:
+        tmux("set-option", "-t", f"={session}:", "@trio_busy", "0")
+    return 0
+
+
+def save(session, quiet=False, auto=False):
+    if auto and tmux("show-options", "-qv", "-t", f"={session}:", "@trio_busy") == "1":
+        return 0
+    win = window_info(session)
+    panes = read_panes(session)
+    if not win or not panes or win["zoomed"]:
+        return 0 if auto else 1
+    spec = observed(panes, win)
+    if spec is None:
+        if not quiet:
+            print("trio save: the panes are not in columns over the team strip, so this arrangement "
+                  "cannot be saved. Use: trio layout \"claude | grok codex | gemini local\"", file=sys.stderr)
+        return 0 if auto else 1
+    spec = normalise(spec)
+    roles = [p["role"] for p in panes if p["role"] in AGENTS]
+    saved = load_saved()
+    reference = reconcile(saved, roles) if saved else default_spec(roles)
+    if auto and close_enough(spec, reference):        # only rounding moved: keep what is stored
+        return 0
+    write_saved(spec)
+    if not quiet:
+        print(f"saved: {describe(spec)}  (team strip {spec['team']} rows)")
+    return 0
+
+
+def main(argv):
+    quiet = auto = False
+    session = ""
+    args = []
+    it = iter(argv)
+    for a in it:
+        if a == "-q":
+            quiet = True
+        elif a == "--auto":
+            auto = True
+        elif a == "-t":
+            session = next(it, "")
+        elif a in ("-h", "--help"):
+            print(__doc__.strip())
+            return 0
+        else:
+            args.append(a)
+    cmd = args[0] if args else "show"
+    session = session or current_session()
+    if not session:
+        print("trio layout: run this inside a trio session (the TEAM strip is the place for it)", file=sys.stderr)
+        return 1
+
+    if cmd == "apply":
+        return apply(session, quiet=quiet)
+    if cmd == "save":
+        return save(session, quiet=quiet, auto=auto)
+
+    win, panes = window_info(session), read_panes(session)
+    if not win or not panes:
+        print(f"trio layout: no trio session called '{session}'", file=sys.stderr)
+        return 1
+    roles = [p["role"] for p in panes if p["role"] in AGENTS]
+
+    if cmd == "show":
+        now = observed(panes, win)
+        print("now:   " + (describe(normalise(now)) if now else "(not in columns)"))
+        saved = load_saved()
+        print("saved: " + (describe(reconcile(saved, roles)) if saved else "(built-in arrangement)"))
+        print('change it:  trio layout "claude | codex grok | gemini local"   ·   trio swap claude codex   ·   trio layout reset')
+        return 0
+    if cmd == "reset":
+        try:
+            os.remove(layout_file())
+        except OSError:
+            pass
+        rc = apply(session, default_spec(roles), quiet=quiet)
+        if rc == 0 and not quiet:
+            print("back to the built-in arrangement")
+        return rc
+    if cmd == "swap":
+        if len(args) != 3:
+            print("usage: trio swap <pane> <pane>   e.g.  trio swap claude codex", file=sys.stderr)
+            return 2
+        a, b = (("local" if x.lower() == "kai" else x.lower()) for x in args[1:3])
+        for x in (a, b):
+            if x not in roles:
+                print(f"trio swap: no '{x}' pane here (have: {', '.join(roles)})", file=sys.stderr)
+                return 2
+        now = observed(panes, win)
+        saved = load_saved()
+        spec = normalise(now) if now else (reconcile(saved, roles) if saved else default_spec(roles))
+        for c in spec["columns"]:
+            for p in c["panes"]:
+                p["role"] = b if p["role"] == a else a if p["role"] == b else p["role"]
+        rc = apply(session, spec, quiet=quiet)
+        if rc == 0:
+            write_saved(spec)
+            if not quiet:
+                print(f"saved: {describe(spec)}")
+        return rc
+    # anything else is an arrangement:  trio layout "claude | codex grok | gemini local"
+    text = " ".join(args[1:] if cmd == "set" else args)
+    try:
+        spec = parse_spec(text, roles)
+    except ValueError as e:
+        print(f"trio layout: {e}", file=sys.stderr)
+        return 2
+    rc = apply(session, spec, quiet=quiet)
+    if rc == 0:
+        write_saved(spec)
+        if not quiet:
+            print(f"saved: {describe(spec)}")
+    return rc
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv[1:]))

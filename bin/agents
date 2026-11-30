@@ -1,6 +1,9 @@
 #!/bin/zsh
 # trio [-w] [--fresh] [dir|name]   (long name: agents)
 # trio setup | doctor | train | mcp   one-time setup, health check, local-model training, MCP server
+# trio layout "claude | codex grok | gemini local"   put the panes where you want them (columns left to
+#                   right, panes in a column top to bottom) · trio swap claude codex · trio save (after
+#                   dragging a border) · trio layout reset. The arrangement is remembered for every session.
 #   trio            the repo you are in, else the folder you used last time
 #   trio my-repo     a folder with that name (or starting with it) under $TRIO_REPOS
 #                   (default ~/Documents/GitHub:~/code:~/src:~/Developer)
@@ -43,8 +46,17 @@ trio_load_config() {
 }
 trio_load_config
 
-# subcommands: trio setup | doctor | train | mcp
+# subcommands: trio setup | doctor | train | mcp | layout | swap | save
 case "$1" in
+  layout|swap|save)
+    sub="$1"; shift
+    here="${0:A:h}"
+    exe="$here/trio-layout"; [[ -x "$exe" ]] || exe="$(command -v trio-layout)"
+    [[ -n "$exe" ]] || { echo "trio: trio-layout is not installed (re-run install.sh)" >&2; exit 1; }
+    case "$sub" in
+      layout) exec "$exe" "$@" ;;
+      *)      exec "$exe" "$sub" "$@" ;;
+    esac ;;
   setup|doctor|train|mcp)
     sub="$1"; shift
     here="${0:A:h}"
@@ -59,7 +71,7 @@ while [[ "$1" == -* ]]; do
   case "$1" in
     -w) worktree=1 ;;
     --fresh) fresh=1 ;;
-    -h|--help) sed -n '2,24p' "$0" | sed 's/^# \{0,1\}//'; exit 0 ;;
+    -h|--help) sed -n '2,27p' "$0" | sed 's/^# \{0,1\}//'; exit 0 ;;
     *) echo "trio: unknown option $1" >&2; exit 2 ;;
   esac
   shift
@@ -102,7 +114,7 @@ attach() {
 }
 
 if tmux has-session -t "=$name" 2>/dev/null; then
-  have=$(tmux show-options -qv -t "=$name" @trio_layout 2>/dev/null)
+  have=$(tmux show-options -qv -t "=${name}:" @trio_layout 2>/dev/null)   # "=name" alone is not a valid target here
   if (( ! fresh )) && [[ "$have" != "$layout_id" ]] && [[ -t 0 ]]; then
     # a session from an older trio: offer the new layout rather than silently showing the old one
     read -q "?trio: '$name' was opened by an older version. Rebuild it with the current layout? This closes the agents running in it. [y/N] " && fresh=1
@@ -150,7 +162,18 @@ tmux set-option -p -t "$grok_pane"   @label 'GROK · builder / independent revie
 tmux set-option -p -t "$gemini_pane" @label 'GEMINI · bulk reading / research'
 (( have_codex )) && tmux set-option -p -t "$codex_pane" @label 'CODEX · builder / independent reviewer'
 tmux set-option -p -t "$kai_pane"    @label 'LOCAL · free local model'
-tmux set-option -p -t "$team_pane"   @label 'TEAM · type:  team "your task"   (also: gask, xask, git)'
+tmux set-option -p -t "$team_pane"   @label 'TEAM · type:  team "your task"   (also: gask, xask, cask · trio layout / swap / save)'
+
+# roles let `trio layout` find the panes; it then applies the saved (or built-in) arrangement and keeps
+# the proportions when the terminal is resized or re-attached
+tmux set-option -p -t "$claude_pane" @role claude
+tmux set-option -p -t "$grok_pane"   @role grok
+tmux set-option -p -t "$gemini_pane" @role gemini
+(( have_codex )) && tmux set-option -p -t "$codex_pane" @role codex
+tmux set-option -p -t "$kai_pane"    @role local
+tmux set-option -p -t "$team_pane"   @role team
+layout_exe="${0:A:h}/trio-layout"; [[ -x "$layout_exe" ]] || layout_exe="$(command -v trio-layout)"
+[[ -n "$layout_exe" ]] && "$layout_exe" apply -q -t "$name"
 
 # send-keys (not a pane command) so a pane drops back to a shell when its agent exits
 local_cmd="$TRIO_LOCAL_CMD"

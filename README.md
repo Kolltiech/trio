@@ -146,6 +146,24 @@ environment turns it off; an environment value of 1 cannot turn it on (the confi
 used instead and the built-in run does not start. A manual `trio train` always works and prints the same
 one-line notice about what is sent.
 
+## Arrange the panes your way
+
+Type these in the TEAM strip at the bottom:
+
+```sh
+trio layout "claude | codex grok | gemini local"      # columns left to right; panes in a column top to bottom
+trio layout "claude=40 | codex grok=35 | gemini local" # optional column widths in percent
+trio swap claude codex                                 # exchange two panes
+trio save                                              # remember the sizes after dragging a border with the mouse
+trio layout                                            # show the current and the saved arrangement
+trio layout reset                                      # back to the built-in arrangement
+```
+
+Names are `claude`, `grok`, `codex`, `gemini` and `local`. The TEAM strip stays full width at the bottom;
+drag its border to change its height. The arrangement is stored in `~/.config/trio/layout`, used for every
+session, and re-applied whenever the terminal is resized or re-attached, so panes keep their proportions.
+The agents keep running while panes move.
+
 ## Context % and tokens in every agent
 
 `trio setup` asks (default yes; `--yes` accepts, `--no-status` skips) whether to show context use in

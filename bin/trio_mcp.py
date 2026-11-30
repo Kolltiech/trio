@@ -6,6 +6,8 @@ Add it to your agent, for example:   claude mcp add --scope user trio -- trio-mc
 
 Only protocol JSON goes to stdout; logs go to stderr. A tool whose CLI is not installed is not listed.
 Env: TRIO_MCP_TIMEOUT (seconds per tool call, default 600), TRIO_MCP_TEAM_TIMEOUT (team_run, default 3000).
+Folders: a `cwd` argument must be inside the folder the server was started in, or inside a folder listed in
+TRIO_REPOS or TRIO_MCP_ROOTS (colon separated); anything else is refused.
 Privacy: prompts are sent to the cloud CLIs you installed; do not send secrets, credentials, health or
 customer data through these tools.
 """
@@ -99,13 +101,43 @@ def _timeout(key="TRIO_MCP_TIMEOUT", default=600.0):
     return t if t > 0 else default
 
 
+START_DIR = None
+
+
+def start_dir():
+    return os.path.realpath(START_DIR or os.getcwd())
+
+
+def allowed_roots():
+    """Folders a tool call may run in: where the server was started, plus any in TRIO_REPOS / TRIO_MCP_ROOTS."""
+    roots = [start_dir()]
+    for key in ("TRIO_REPOS", "TRIO_MCP_ROOTS"):
+        for part in os.environ.get(key, "").split(":"):
+            if part.strip():
+                roots.append(os.path.realpath(os.path.expanduser(part.strip())))
+    return roots
+
+
+def _inside(path, root):
+    try:
+        return os.path.commonpath([path, root]) == root
+    except ValueError:
+        return False
+
+
 def _cwd(args):
     c = args.get("cwd")
     if c in (None, ""):
-        return None, None
-    if not isinstance(c, str) or not Path(c).expanduser().is_dir():
+        return start_dir(), None
+    if not isinstance(c, str):
+        return None, "`cwd` must be a string"
+    real = os.path.realpath(os.path.expanduser(c))      # resolves symlinks and `..`
+    if not os.path.isdir(real):
         return None, f"cwd is not a folder: {c}"
-    return str(Path(c).expanduser()), None
+    if not any(_inside(real, r) for r in allowed_roots()):
+        return None, (f"cwd {c} is outside the folders trio-mcp may work in (the folder it was started in, "
+                      "TRIO_REPOS and TRIO_MCP_ROOTS)")
+    return real, None
 
 
 def _need(args, key):
@@ -194,7 +226,7 @@ def handle(msg):
         return {"jsonrpc": "2.0", "id": rid, "result": {"tools": list_tools()}}
     if method == "tools/call":
         name = params.get("name")
-        if name not in TOOLS:
+        if not isinstance(name, str) or name not in TOOLS:
             return _error(rid, -32602, f"unknown tool: {name}")
         try:
             text, is_err = call_tool(name, params.get("arguments") or {})
@@ -231,6 +263,8 @@ def main(argv=None):
         print(__doc__)
         return 0
     tc.apply_config()
+    global START_DIR
+    START_DIR = os.getcwd()
     real_out = sys.stdout
     sys.stdout = sys.stderr              # nothing but protocol JSON may reach the real stdout
     serve(sys.stdin, real_out)

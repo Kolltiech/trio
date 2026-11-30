@@ -23,9 +23,29 @@ class SetupTests(IsolatedCase):
         text = self.cfg_text()
         self.assertIn("TEAM_LOCAL_MODEL=m1:latest", text)
         self.assertIn("TRIO_TEACHERS=grok,gemini,claude", text)
-        self.assertIn("TRIO_TRAIN=1", text)
+        self.assertNotIn("TRIO_TRAIN=", text)               # --yes never turns on uploads by itself
+        self.assertIn("trio setup --train", r.stdout)
         self.assertIn("claude mcp add --scope user trio -- trio-mcp", r.stdout)
         self.assertIn("gemini mcp add --scope user trio trio-mcp", r.stdout)
+
+    def test_train_flag_records_consent(self):
+        r = self.run_script("trio-setup", "--yes", "--train", stdin="")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertIn("TRIO_TRAIN=1", self.cfg_text())
+        r = self.run_script("trio-setup", "--yes", stdin="")           # a later --yes keeps it
+        self.assertIn("TRIO_TRAIN=1", self.cfg_text())
+
+    def test_at_most_four_questions(self):
+        r = self.run_script("trio-setup", "--yes", stdin="")
+        import re
+        self.assertEqual(set(re.findall(r"(\d)/4", r.stdout)) - {"1", "2", "3", "4"}, set())
+        self.assertNotIn("/5", r.stdout)
+
+    def test_no_tty_without_yes_skips_status_edits(self):
+        r = self.run_script("trio-setup", stdin="")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertEqual(list(self.agentcfg.iterdir()), [])
+        self.assertIn("trio setup --yes", r.stdout)
 
     def test_no_tty_does_not_prompt(self):
         r = self.run_script("trio-setup", stdin="")        # no --yes, stdin is a pipe

@@ -37,11 +37,12 @@ CONFIG_KEYS = (
     ("TEAM_CLAUDE_MODEL", "model alias for Claude steps"),
     ("TRIO_REPOS", "folders searched by `trio <name>` (colon separated)"),
     ("TRIO_TEACHERS", "CLIs that grade the local model in `trio train` (comma separated)"),
-    ("TRIO_TRAIN", "1 = train the local model automatically when a session starts, 0 = never"),
+    ("TRIO_TRAIN", "1 = you agreed that sessions may train the local model (sends short excerpts of tracked files to your teacher CLIs); written by `trio setup --train`"),
     ("TRIO_TRAIN_EVERY_HOURS", "minimum hours between automatic training runs per repo"),
     ("TRIO_LOCAL_CMD", "command for the fourth pane (default: kai if installed, else lask -i)"),
     ("TRIO_STATUS", "1 = show context % and tokens in each agent's status row (set up by `trio setup`)"),
     ("TRIO_LESSONS_MAX_BYTES", "most lesson text injected into a local-model prompt"),
+    ("TRIO_MCP_ROOTS", "extra folders (colon separated) the MCP tools may run in, besides where trio-mcp starts"),
     ("TRIO_MCP_TIMEOUT", "seconds a trio-mcp tool call may run before it is stopped"),
 )
 
@@ -257,10 +258,10 @@ def lessons_context(root, cap=None):
 
 def append_lessons(root, lessons, date=None):
     path = lessons_path(root)
-    path.parent.mkdir(parents=True, exist_ok=True)
+    path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
     date = date or time.strftime("%Y-%m-%d")
     new = not path.exists()
-    with open(path, "a") as fh:
+    with open(os.open(str(path), os.O_WRONLY | os.O_CREAT | os.O_APPEND, 0o600), "a") as fh:
         if new:
             fh.write(f"# trio lessons for {Path(root).name}\n\n")
         for text in lessons:
@@ -275,9 +276,14 @@ def norm_lesson(text):
 # ---------- secrets -------------------------------------------------------------------------------
 
 SECRET_FILE_PATTERNS = (".env*", "*.pem", "*.key", "*.p8", "*.p12", "Secrets.plist", "*credentials*",
-                        "*.keystore", "google-services.json", "GoogleService-Info.plist")
+                        "*.keystore", "google-services.json", "GoogleService-Info.plist", "*secret*",
+                        "id_rsa*", "id_ed25519*", "id_ecdsa*", "*.pfx", "*.jks", ".npmrc", ".netrc", ".pypirc",
+                        "*.token", ".htpasswd")
+CONFIG_LIKE_EXT = {".yaml", ".yml", ".toml", ".ini", ".cfg", ".conf", ".properties", ".json", ".env", ".plist",
+                   ".xml", ".tfvars"}
+CONFIG_LIKE_NAMES = ("config", "settings")
 
-SECRET_SHAPES = re.compile("|".join((
+_TOKEN_SHAPES = re.compile("|".join((
     r"-----BEGIN [A-Z ]*PRIVATE KEY-----",
     r"\bAKIA[0-9A-Z]{16}\b",
     r"\bgh[pousr]_[A-Za-z0-9]{30,}",
@@ -287,13 +293,57 @@ SECRET_SHAPES = re.compile("|".join((
     r"\bxox[baprs]-[A-Za-z0-9-]{10,}",
     r"\bAIza[0-9A-Za-z_-]{35}",
     r"\beyJ[A-Za-z0-9_-]{10,}\.eyJ[A-Za-z0-9_-]{10,}",
-    r"(?i:\b(?:password|passwd|secret|api[_-]?key|access[_-]?token|auth[_-]?token)\b\s*[:=]\s*['\"][^'\"\s]{8,}['\"])",
+    r"(?i:\bbearer\s+[A-Za-z0-9._~+/=-]{20,})",
+    r"[A-Za-z][A-Za-z0-9+.-]*://[^/\s:@]*:[^/\s@]{3,}@",      # scheme://user:pass@host
 )))
 
-BINARY_EXT = {".png", ".jpg", ".jpeg", ".gif", ".webp", ".ico", ".pdf", ".zip", ".gz", ".tar", ".tgz", ".bz2",
-              ".xz", ".7z", ".jar", ".class", ".so", ".dylib", ".dll", ".exe", ".bin", ".o", ".a", ".mp3",
-              ".mp4", ".mov", ".wav", ".woff", ".woff2", ".ttf", ".otf", ".eot", ".sqlite", ".db", ".pyc",
-              ".wasm", ".psd", ".ai", ".heic", ".lock"}
+# a variable/key name that mentions a secret, anywhere inside snake_case, kebab-case or camelCase, followed
+# by : or = and a value. Whether the value is a literal is decided by _literal_secret().
+_KV = re.compile(r"""(?P<key>[A-Za-z0-9_.\-]*(?:password|passwd|pwd|secret|token|api[_-]?key|private[_-]?key|"""
+                 r"""credential|access[_-]?key|auth[_-]?key)[A-Za-z0-9_.\-]*)["']?\s*[:=]\s*"""
+                 r"""(?P<val>"[^"\n]*"|'[^'\n]*'|[^\s,;)\]}]+)""", re.I)
+
+
+def _literal_secret(val):
+    quoted = len(val) >= 2 and val[0] in "\"'" and val[-1] == val[0]
+    v = val[1:-1] if quoted else val
+    if len(v) < (8 if quoted else 10) or re.search(r"\s", v):
+        return False
+    if v[0] in "$<%{" or "(" in v or ")" in v:               # placeholders and calls, not literals
+        return False
+    has_digit, has_alpha = any(c.isdigit() for c in v), any(c.isalpha() for c in v)
+    if quoted:
+        return has_digit or any(c.isupper() for c in v) or any(c in "!@#$%^&*+/=~" for c in v) \
+            or (len(v) >= 20 and "_" not in v and "." not in v)
+    return has_digit and has_alpha and "_" not in v and "[" not in v and "." not in v
+
+
+def find_secret(text):
+    """Why `text` looks like it holds a credential, or None. A line that only names a variable
+    (`password_field = get_input()`, `token_count = 0`) does not count: a literal value must follow."""
+    text = text or ""
+    m = _TOKEN_SHAPES.search(text)
+    if m:
+        return "token or credential pattern"
+    for m in _KV.finditer(text):
+        if _literal_secret(m.group("val")):
+            return f"literal value assigned to '{m.group('key')}'"
+    return None
+
+
+def has_secret_shape(text):
+    return find_secret(text) is not None
+
+
+def guard_outbound(text):
+    """The one check every text bound for a cloud CLI in training passes through. Returns a reason to
+    refuse sending, or None."""
+    return find_secret(text)
+
+
+def is_config_like(path):
+    p = Path(str(path))
+    return p.suffix.lower() in CONFIG_LIKE_EXT or any(n in p.name.lower() for n in CONFIG_LIKE_NAMES)
 
 
 def is_secret_file(path):
@@ -305,8 +355,10 @@ def is_secret_file(path):
     return False
 
 
-def has_secret_shape(text):
-    return bool(SECRET_SHAPES.search(text or ""))
+BINARY_EXT = {".png", ".jpg", ".jpeg", ".gif", ".webp", ".ico", ".pdf", ".zip", ".gz", ".tar", ".tgz", ".bz2",
+              ".xz", ".7z", ".jar", ".class", ".so", ".dylib", ".dll", ".exe", ".bin", ".o", ".a", ".mp3",
+              ".mp4", ".mov", ".wav", ".woff", ".woff2", ".ttf", ".otf", ".eot", ".sqlite", ".db", ".pyc",
+              ".wasm", ".psd", ".ai", ".heic", ".lock"}
 
 
 def shareable_files(root):
@@ -419,7 +471,8 @@ def oneshot(agent, prompt, cwd=None, timeout=600):
     return (out, "") if out else ("", "empty answer")
 
 
-def cap_output(text, cap=OUTPUT_CAP):
+def cap_output(text, cap=None):
+    cap = OUTPUT_CAP if cap is None else cap
     if len(text) <= cap:
         return text
     return text[:cap] + f"\n\n[output truncated: {len(text) - cap} more characters]"

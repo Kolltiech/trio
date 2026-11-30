@@ -116,12 +116,52 @@ class McpTests(IsolatedCase):
 
     def test_cwd_is_used_and_output_capped(self):
         repo = self.git_repo()
-        trio_mcp.tc.OUTPUT_CAP = 100
         text = trio_mcp.tc.cap_output("a" * 500, 100)
         self.assertIn("truncated", text)
         self.assertLess(len(text), 200)
         text, err = trio_mcp.call_tool("ask_claude", {"question": "q", "cwd": str(repo)})
         self.assertFalse(err, text)
+
+    def test_cwd_must_be_inside_allowed_roots(self):
+        del os.environ["TRIO_MCP_ROOTS"]
+        trio_mcp.START_DIR = str(self.tmp)
+        self.addCleanup(setattr, trio_mcp, "START_DIR", None)
+        inside = self.git_repo()
+        outside = self.tmp.parent                                   # the folder above the start dir
+        text, err = trio_mcp.call_tool("ask_claude", {"question": "q", "cwd": str(inside)})
+        self.assertFalse(err, text)
+        for bad in (str(outside), "/", str(inside) + "/../..", os.path.expanduser("~")):
+            text, err = trio_mcp.call_tool("ask_claude", {"question": "q", "cwd": bad})
+            self.assertTrue(err, bad)
+            self.assertIn("outside the folders", text)
+        link = self.tmp / "escape"
+        link.symlink_to("/")                                         # symlink pointing out
+        text, err = trio_mcp.call_tool("ask_claude", {"question": "q", "cwd": str(link)})
+        self.assertTrue(err)
+        self.assertIn("outside the folders", text)
+        os.environ["TRIO_MCP_ROOTS"] = "/usr"                        # explicitly allowed extra root
+        text, err = trio_mcp.call_tool("ask_claude", {"question": "q", "cwd": "/usr/bin"})
+        self.assertFalse(err, text)
+        os.environ["TRIO_REPOS"] = str(outside)
+        text, err = trio_mcp.call_tool("ask_claude", {"question": "q", "cwd": str(outside)})
+        self.assertFalse(err, text)
+
+    def test_omitted_cwd_is_the_start_dir(self):
+        trio_mcp.START_DIR = str(self.tmp)
+        self.addCleanup(setattr, trio_mcp, "START_DIR", None)
+        self.assertEqual(trio_mcp._cwd({})[0], os.path.realpath(str(self.tmp)))
+
+    def test_unhashable_tool_name_is_invalid_params(self):
+        c = self.client()
+        self.assertEqual(c.rpc("tools/call", {"name": ["x"], "arguments": {}})["error"]["code"], -32602)
+
+    def test_output_cap_applies_through_tools_call(self):
+        (self.stubdir / "gemini").write_text('#!/bin/sh\ncat >/dev/null\nhead -c 300000 /dev/zero | tr "\\0" "a"\n')
+        (self.stubdir / "gemini").chmod(0o755)
+        text, err = trio_mcp.call_tool("ask_gemini", {"question": "q"})
+        self.assertFalse(err)
+        self.assertLess(len(text), 100_500)
+        self.assertIn("truncated", text)
 
     def test_team_plan_runs_team_without_executing_anything(self):
         os.environ["STUB_LOG"] = str(self.tmp / "log")

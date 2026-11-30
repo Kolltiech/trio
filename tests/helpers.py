@@ -122,6 +122,7 @@ class IsolatedCase(unittest.TestCase):
         os.environ["XDG_CONFIG_HOME"] = str(self.cfg)
         os.environ["XDG_DATA_HOME"] = str(self.data)
         os.environ["PATH"] = f"{self.stubdir}:/usr/bin:/bin"
+        os.environ["TRIO_MCP_ROOTS"] = str(self.tmp)       # tool calls may use the temp repos
         os.environ["STUB_LOG"] = str(self.tmp / "stub.log")
         # status-row edits must never reach a real ~/.claude, ~/.grok, ~/.codex or ~/.gemini
         self.agentcfg = self.tmp / "agentcfg"

@@ -173,6 +173,52 @@ class StatusEditTests(IsolatedCase):
         self.assertFalse(self.path("codex").exists())
 
 
+class StatusHardeningTests(IsolatedCase):
+    stubs = ("claude", "grok", "codex", "gemini")
+
+    def test_symlinked_config_is_edited_in_place_not_replaced(self):
+        real = self.tmp / "dotfiles"
+        real.mkdir()
+        (real / "claude.json").write_text('{"model": "opus"}')
+        link = self.agentcfg / "claude-settings.json"
+        link.symlink_to(real / "claude.json")
+        (real / "codex.toml").write_text('model = "x"\n')
+        os.symlink(real / "codex.toml", self.agentcfg / "codex-config.toml")
+        ts.apply_all()
+        self.assertTrue(link.is_symlink())
+        self.assertTrue((self.agentcfg / "codex-config.toml").is_symlink())
+        self.assertIn("statusLine", json.loads((real / "claude.json").read_text()))
+        self.assertEqual(json.loads((real / "claude.json").read_text())["model"], "opus")
+        self.assertIn("status_line", (real / "codex.toml").read_text())
+
+    def test_command_path_with_spaces_is_quoted_for_claude(self):
+        ts.status_for("claude", apply=True)
+        cmd = json.loads(ts.config_path("claude").read_text())["statusLine"]["command"]
+        import shlex
+        self.assertEqual(len(shlex.split(cmd)), 1)
+
+    def test_crlf_toml_keeps_its_line_endings(self):
+        ts.config_path("codex").write_bytes(b'model = "x"\r\n[tui]\r\ntheme = "d"\r\n')
+        self.assertEqual(ts.status_for("codex", apply=True)[0], "enabled")
+        raw = ts.config_path("codex").read_bytes()
+        self.assertNotIn(b"\n", raw.replace(b"\r\n", b""))
+        self.assertEqual(tomllib.loads(raw.decode())["tui"]["status_line"], ts.CODEX_ITEMS)
+
+    def test_failed_toml_edit_leaves_no_stray_backup(self):
+        ts.config_path("grok").write_text("ui = { theme = 'x' }\n")
+        for _ in range(3):
+            self.assertEqual(ts.status_for("grok", apply=True)[0], "left alone")
+        self.assertEqual(list(self.agentcfg.glob("grok-config.toml.trio-bak-*")), [])
+        self.assertEqual(ts.config_path("grok").read_text(), "ui = { theme = 'x' }\n")
+
+    def test_statusline_survives_inf_and_nan(self):
+        for raw in ('{"context_window":{"context_window_size":1e999,"context_tokens":5}}',
+                    '{"context_window":{"used_percentage":NaN}}'):
+            out = statusline(None, {"NO_COLOR": "1"}, raw=raw)
+            self.assertTrue(out.startswith("Ctx:"), out)
+            self.assertNotIn("nan", out.lower())
+
+
 class SetupStatusTests(IsolatedCase):
     stubs = ("claude", "grok", "codex", "gemini")
 

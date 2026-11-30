@@ -1,7 +1,8 @@
 """trio setup [--yes]     detect your CLIs and local models, ask up to 4 short questions, write the config
 trio doctor            the same detection, read-only (also: trio setup --check)
 
-  --yes     take every default, ask nothing (also what happens when there is no terminal)
+  --yes     take every default, ask nothing (does not turn on background training)
+  --train   agree to background training (sends short excerpts of tracked files to your cloud CLIs)
   --no-status  do not touch the agents' status-row settings
   --check   change nothing; exit 0 if at least one cloud CLI (claude, grok, gemini, codex) and tmux are usable
 
@@ -105,42 +106,46 @@ def main(argv=None):
     new_default = lambda k, v: new.setdefault(k, v)   # keep what the user has, else fill the default
 
     owner_default = existing.get("TEAM_OWNER") or git_user_name() or "the owner"
-    new["TEAM_OWNER"] = ask("1/5  Your name (agents are told what needs you)", owner_default, interactive)
+    new["TEAM_OWNER"] = ask("1/4  Your name (agents are told what needs you)", owner_default, interactive)
 
     models = d["models"]
     if models:
         cur = existing.get("TEAM_LOCAL_MODEL")
         model_default = cur if cur else models[0]
         print(f"     local models found: {', '.join(models)}")
-        new["TEAM_LOCAL_MODEL"] = ask("2/5  Local model for lask, drafts and training", model_default, interactive)
+        new["TEAM_LOCAL_MODEL"] = ask("2/4  Local model for lask, drafts and training", model_default, interactive)
         new_default("TEAM_LOCAL_URL", tc.local_url())
     elif "TEAM_LOCAL_MODEL" in existing:
         pass
     else:
-        print("2/5  No local model found (optional). Install Ollama and `ollama pull` a model, then re-run.")
-
-    found = [p for p in STD_REPO_DIRS if Path(p).expanduser().is_dir()]
-    repos_default = existing.get("TRIO_REPOS") or ":".join(str(Path(p).expanduser()) for p in found)
-    new["TRIO_REPOS"] = ask("3/5  Folders searched by `trio <name>` (colon separated)", repos_default, interactive) \
-        if repos_default or interactive else ""
-    if not new["TRIO_REPOS"]:
-        del new["TRIO_REPOS"]
+        print("2/4  No local model found (optional). Install Ollama and `ollama pull` a model, then re-run.")
 
     teachers_default = existing.get("TRIO_TEACHERS") or ",".join(c for c in tc.TEACHER_ORDER if d["tools"][c])
     if teachers_default:
         new_default("TRIO_TEACHERS", teachers_default)
     if models or "TEAM_LOCAL_MODEL" in existing:
-        train_default = "n" if tc.truthy_off(existing.get("TRIO_TRAIN", "1")) else "y"
-        ans = ask("4/5  Train the local model in the background when a session starts? (costs your own CLI usage)",
-                  train_default, interactive)
-        new["TRIO_TRAIN"] = "0" if ans.lower().startswith("n") else "1"
+        if "--train" in argv:
+            new["TRIO_TRAIN"] = "1"
+        elif interactive:
+            print(f"     Training sends short excerpts of a repo's tracked text files (never secret-looking ones) "
+                  f"to {teachers_default or 'your cloud CLIs'}, on your own subscriptions.")
+            ans = ask("3/4  Let trio train the local model in the background when a session starts?",
+                      "y" if existing.get("TRIO_TRAIN") == "1" else "n", True)
+            new["TRIO_TRAIN"] = "1" if ans.lower().startswith("y") else "0"
+        elif existing.get("TRIO_TRAIN") != "1":
+            print("3/4  Background training stays OFF: it sends short excerpts of a repo's tracked files to "
+                  f"{teachers_default or 'your cloud CLIs'}. To agree to that, run `trio setup --train`.")
     status_default = "n" if tc.truthy_off(existing.get("TRIO_STATUS", "1")) else "y"
+    status_on = False
     if "--no-status" in argv:
-        status_on = False
-    else:
-        ans = ask("5/5  Show context % and tokens in each agent's status row?", status_default, interactive)
+        pass
+    elif interactive or yes:
+        ans = ask("4/4  Show context % and tokens in each agent's status row? (edits each agent's own settings, "
+                  "with a backup)", status_default, interactive)
         status_on = not ans.lower().startswith("n")
         new["TRIO_STATUS"] = "1" if status_on else "0"
+    else:
+        print("4/4  Status rows not changed (no terminal). To add them: trio setup --yes")
     new_default("TRIO_TRAIN_EVERY_HOURS", "20")
     new_default("TEAM_CLAUDE_MODEL", "sonnet")
 

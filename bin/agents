@@ -17,8 +17,8 @@
 # Re-running for the same dir re-attaches to the existing session.
 # TRIO_ON_START="command" runs once, in a second tmux window named "auto", each time a session is
 # created (not on re-attach): use it for start-up chores. Look at it with Ctrl-b 1, back with Ctrl-b 0.
-# Without TRIO_ON_START, a session in a git repo starts `trio train --auto` there instead (at most every
-# TRIO_TRAIN_EVERY_HOURS per repo; TRIO_TRAIN=0 turns it off).
+# Without TRIO_ON_START, a session in a git repo starts `trio train --auto` there instead, but only after you
+# agreed with `trio setup --train` (at most every TRIO_TRAIN_EVERY_HOURS per repo; TRIO_TRAIN=0 turns it off).
 # In the bottom strip:  team "task"  hands one task to all four and prints the result.
 # Keys: Ctrl-b then arrow = move between panes · Ctrl-b z = zoom a pane full-screen (again to undo)
 #       Ctrl-b d = detach (agents keep running) · mouse click/scroll works.

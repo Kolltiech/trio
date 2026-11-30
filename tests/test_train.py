@@ -68,6 +68,103 @@ class SecretFilterTests(IsolatedCase):
         self.assertFalse(tc.has_secret_shape("def add(a, b): return a + b"))
 
 
+SECRET_POSITIVES = [
+    'DB_PASSWORD = "hunter2hunter2"', 'STRIPE_API_KEY = "abcd1234efgh"', 'client_secret: "s3cr3tvalue99"',
+    "SECRET_KEY='Zx9!kd8sl2mm'", "export API_KEY=abc123def456ghi", '{"api_key": "AbCd1234EfGh"}',
+    'apiKey: "AbCd1234EfGh"', "api_key: abc123def456ghi", 'DATABASE_URL = "postgres://user:pass@db.example.com/app"',
+    "redis://:s3cretpw@cache:6379", "Authorization: Bearer abcdefghijklmnopqrstuvwx",
+    "-----BEGIN OPENSSH PRIVATE KEY-----", "key = sk-abcdefghijklmnopqrstuvwxyz", "sk_live_abcdefghijklmnop12",
+    "ghp_" + "a" * 36, "github_pat_" + "A1b2" * 8, "xoxb-1234567890-abcdefghij", "AKIAABCDEFGHIJKLMNOP",
+    "AIza" + "a" * 35, "eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxMjM0NTY3ODkwIn0.sig", "mySecretToken = 'Abc12345Xyz!'",
+    "auth-token: \"tok_Live9988776655\"", "private_key = 'AAAA1111BBBB2222'",
+]
+SECRET_NEGATIVES = [
+    "password_field = get_input()", "token_count = 5", "if key in cache:", "def check_password(user, password):",
+    'password = request.form["password"]', 'api_key = os.environ["API_KEY"]', "secret = None", "max_tokens = 4096",
+    "auth_token = get_token(user)", '"password": "Enter your password"', "PASSWORD_MIN_LENGTH = 12",
+    "token = tokens[i]", 'password_field = "password_field"', "token_count_total = 1234567890",
+    "tokenizer = Tokenizer(vocab)", "for token in tokens:", "secret_manager = SecretManager()",
+    "api_key = None  # set later", "password: ${DB_PASSWORD}", "git clone https://github.com/org/repo",
+    "url = 'http://localhost:8080/path'", "def add(a, b): return a + b",
+]
+
+
+class SecretDetectorTests(unittest.TestCase):
+    def test_positives(self):
+        for t in SECRET_POSITIVES:
+            self.assertTrue(tc.has_secret_shape(t), t)
+            self.assertIsNotNone(tc.guard_outbound("some code\n" + t + "\nmore"), t)
+
+    def test_ordinary_code_is_not_flagged(self):
+        for t in SECRET_NEGATIVES:
+            self.assertFalse(tc.has_secret_shape(t), t)
+        self.assertIsNone(tc.guard_outbound("\n".join(SECRET_NEGATIVES)))
+
+
+class OutboundGuardTests(IsolatedCase):
+    def test_teacher_call_refuses_secret_prompts_without_running_the_cli(self):
+        t = tt.Teachers(["grok"])
+        out, err = t.call("grok", 'config = {"DB_PASSWORD": "hunter2hunter2"}')
+        self.assertEqual(out, "")
+        self.assertTrue(err.startswith("blocked:"))
+        self.assertEqual(t.calls, 0)
+        self.assertFalse((self.tmp / "stub.log").exists())
+
+    def test_task_sources_are_filtered(self):
+        tasks = self.tmp / "t.txt"
+        tasks.write_text('Fix this: DB_PASSWORD = "hunter2hunter2"\nWrite add(a, b).\n')
+        fake = FakeOllama(reply="attempt")
+        self.addCleanup(fake.close)
+        os.environ.update(TEAM_LOCAL_URL=fake.url, TEAM_LOCAL_MODEL="m")
+        r = self.run_script("trio-train", "--task-file", str(tasks), "--dry-run", "--teachers", "grok", cwd=self.git_repo(), timeout=60)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertNotIn("hunter2", (self.tmp / "stub.log").read_text() if (self.tmp / "stub.log").exists() else "")
+        log = next((tc.data_home() / "train" / "runs").glob("*.jsonl")).read_text()
+        self.assertEqual(log.count('"type": "task"'), 1)
+
+    def test_secret_in_local_attempt_is_not_sent_to_teachers(self):
+        fake = FakeOllama(reply='Here you go: DB_PASSWORD = "hunter2hunter2"')
+        self.addCleanup(fake.close)
+        os.environ.update(TEAM_LOCAL_URL=fake.url, TEAM_LOCAL_MODEL="m")
+        tasks = self.tmp / "t.txt"
+        tasks.write_text("Write add(a, b).\n")
+        r = self.run_script("trio-train", "--task-file", str(tasks), "--dry-run", "--teachers", "grok", cwd=self.git_repo(), timeout=60)
+        self.assertEqual(r.returncode, 1)                           # nothing could be graded
+        self.assertIn("not sent to teachers", r.stderr)
+        self.assertFalse((self.tmp / "stub.log").exists())          # grok was never run
+
+    def test_config_like_and_secret_named_files_are_never_excerpted(self):
+        files = {"app.py": "def f():\n    return 1\n", "settings.py": "X = 1\n", "deploy.yaml": "a: 1\n",
+                 "data.json": "{}\n", "secrets.py": "A = 1\n", ".npmrc": "x\n", "id_rsa": "x\n", "config.ini": "[a]\n"}
+        repo = self.git_repo("cfgrepo", files)
+        listed = tc.shareable_files(repo)
+        self.assertNotIn("secrets.py", listed)
+        self.assertNotIn(".npmrc", listed)
+        self.assertNotIn("id_rsa", listed)
+        names = [f for f, _ in tt.pick_excerpts(repo, listed)]
+        self.assertEqual(names, ["app.py"])
+
+    def test_new_secret_file_patterns(self):
+        for n in ("id_rsa", "id_ed25519.pub", "a/b/.npmrc", ".netrc", ".pypirc", "x.pfx", "x.jks", "api.token", "my_secret_notes.md"):
+            self.assertTrue(tc.is_secret_file(n), n)
+
+    def test_prompt_with_secret_in_consolidation_is_refused(self):
+        t = tt.Teachers(["gemini"])
+        out, err = t.call("gemini", tt.consolidate_prompt([("grok", 'use password = "Abcd1234efgh"')], ""))
+        self.assertTrue(err.startswith("blocked:"))
+
+
+class PermissionTests(IsolatedCase):
+    def test_log_and_lessons_are_private(self):
+        repo = self.git_repo()
+        p = tc.append_lessons(repo, ["a lesson that is long enough"], date="2026-11-01")
+        self.assertEqual(p.stat().st_mode & 0o777, 0o600)
+        log = tt.Log(tt.runs_dir() / "x.jsonl", "x")
+        log.write("start")
+        log.close()
+        self.assertEqual((tt.runs_dir() / "x.jsonl").stat().st_mode & 0o777, 0o600)
+
+
 class TrainBase(IsolatedCase):
     def setUp(self):
         super().setUp()
@@ -200,6 +297,14 @@ class TrainRunTests(TrainBase):
 
 
 class AutoTrainTests(TrainBase):
+    def setUp(self):
+        super().setUp()
+        self.consent()
+
+    def consent(self, value="1"):
+        (self.cfg / "trio").mkdir(exist_ok=True)
+        (self.cfg / "trio" / "config").write_text(f"TRIO_TRAIN={value}\n")
+
     def test_due_logic_with_stamp(self):
         root = tc.project_root(self.repo)
         self.assertTrue(tt.auto_due(root))
@@ -228,10 +333,10 @@ class AutoTrainTests(TrainBase):
     def test_auto_check_reasons(self):
         r = self.train("--auto-check")
         self.assertEqual(r.returncode, 0, r.stderr)
-        os.environ["TRIO_TRAIN"] = "0"
+        os.environ["TRIO_TRAIN"] = "0"                            # the environment can switch it off
         r = self.train("--auto-check")
         self.assertEqual(r.returncode, 1)
-        self.assertIn("TRIO_TRAIN is off", r.stderr)
+        self.assertIn("background training is off", r.stderr)
         del os.environ["TRIO_TRAIN"]
         os.environ["TRIO_ON_START"] = "echo mine"
         r = self.train("--auto-check")
@@ -241,6 +346,23 @@ class AutoTrainTests(TrainBase):
         for n in ("claude", "grok", "gemini"):
             (self.stubdir / n).unlink()
         self.assertEqual(self.train("--auto-check").returncode, 1)
+
+    def test_no_consent_no_auto_train(self):
+        (self.cfg / "trio" / "config").unlink()                   # no config at all
+        self.assertEqual(self.train("--auto-check").returncode, 1)
+        self.assertEqual(self.train("--auto").returncode, 0)
+        self.assertEqual(self.logs(), [])
+        self.consent("0")
+        self.assertEqual(self.train("--auto-check").returncode, 1)
+        (self.cfg / "trio" / "config").write_text("TEAM_OWNER=x\n")   # key absent
+        self.assertEqual(self.train("--auto-check").returncode, 1)
+        (self.cfg / "trio" / "config").unlink()
+        os.environ["TRIO_TRAIN"] = "1"                            # env alone cannot give consent
+        self.assertEqual(self.train("--auto-check").returncode, 1)
+
+    def test_manual_run_prints_the_notice(self):
+        r = self.train("--tasks", "1", "--dry-run")
+        self.assertIn("excerpts of this repo's tracked text files", r.stderr)
 
     def test_auto_run_stamps_then_skips_until_due(self):
         os.environ["TRIO_TRAIN_EVERY_HOURS"] = "20"

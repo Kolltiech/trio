@@ -27,8 +27,9 @@ no new lessons.
 Cost: N + N x (teachers) + 1 cloud calls on your own subscriptions (about 10 for the defaults with two
 teachers), plus N local calls. Prompts that leave your machine go only to the teacher CLIs you installed.
 
-Automatic training: when a trio session starts in a git repo, a local model and at least one teacher are
-available, and the last run for that repo is older than TRIO_TRAIN_EVERY_HOURS (default 20), a run starts in
+Automatic training (OFF until you enable it with `trio setup --train`, which records that you agree short
+excerpts of tracked files go to the teacher CLIs): when a trio session starts in a git repo, a local model and at
+least one teacher are available, and the last run for that repo is older than TRIO_TRAIN_EVERY_HOURS (default 20), a run starts in
 the background window `auto`. TRIO_TRAIN=0 turns it off. If you set TRIO_ON_START it is used instead.
 Config keys (see `trio setup`): TEAM_LOCAL_URL, TEAM_LOCAL_MODEL, TRIO_TEACHERS, TRIO_TRAIN,
 TRIO_TRAIN_EVERY_HOURS, TRIO_LESSONS_MAX_BYTES.
@@ -157,7 +158,7 @@ def load_task_file(path):
 
 def pick_excerpts(root, files):
     """A few short, secret-free excerpts of source files, spread across the repo."""
-    cands = [f for f in files if Path(f).suffix.lower() in CODE_EXT]
+    cands = [f for f in files if Path(f).suffix.lower() in CODE_EXT and not tc.is_config_like(f)]
     if not cands:
         cands = files
     step = max(1, len(cands) // EXCERPT_FILES)
@@ -168,7 +169,7 @@ def pick_excerpts(root, files):
         except OSError:
             continue
         body = "\n".join(lines)[:EXCERPT_CHARS]
-        if not body.strip() or tc.has_secret_shape(body):
+        if not body.strip() or tc.guard_outbound(body):
             continue
         out.append((f, body))
         if len(out) >= EXCERPT_FILES:
@@ -224,6 +225,10 @@ class Teachers:
             note(f"  teacher {name} dropped for this run: {why}")
 
     def call(self, name, prompt):
+        """Every prompt bound for a cloud CLI goes through here: refused when it looks like it holds a secret."""
+        why = tc.guard_outbound(prompt)
+        if why:
+            return "", f"blocked: not sent, it looks like it contains a secret ({why})"
         self.calls += 1
         with tempfile.TemporaryDirectory(prefix="trio_teach_") as empty:   # teachers see only what we send
             return tc.oneshot(name, prompt, empty, self.timeout)
@@ -234,8 +239,8 @@ class Teachers:
 class Log:
     def __init__(self, path, run_id):
         self.path, self.run_id = path, run_id
-        path.parent.mkdir(parents=True, exist_ok=True)
-        self.fh = open(path, "a")
+        path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
+        self.fh = open(os.open(str(path), os.O_WRONLY | os.O_CREAT | os.O_APPEND, 0o600), "a")
 
     def write(self, type_, **kw):
         rec = {"t": time.strftime("%Y-%m-%dT%H:%M:%S"), "run": self.run_id, "type": type_}
@@ -300,6 +305,11 @@ def run_train(root, tasks, teachers, log, dry_run, save_lessons=True):
         if not text:
             note(f"  task {i + 1}: local model failed ({err})")
             continue
+        why = tc.guard_outbound(task + "\n" + text)
+        if why:
+            note(f"  task {i + 1}: not sent to teachers ({why})")
+            log.write("blocked", i=i, reason=why)
+            continue
         act = teachers.active
         if not act:
             break
@@ -307,6 +317,9 @@ def run_train(root, tasks, teachers, log, dry_run, save_lessons=True):
             futs = {t: ex.submit(teachers.call, t, grade_prompt(task, text, current)) for t in act}
             results = {t: f.result() for t, f in futs.items()}
         for t, (out, e) in results.items():
+            if not out and (e or "").startswith("blocked:"):
+                log.write("blocked", i=i, teacher=t, reason=e)
+                continue
             if not out:
                 teachers.drop(t, e or "no answer")
                 log.write("grade", i=i, teacher=t, score=None, error=e or "no answer")
@@ -372,7 +385,11 @@ def print_summary(root, summary, log_path, dry_run, replay_of=None, before=None)
 # ---------- automatic runs ------------------------------------------------------------------------
 
 def auto_enabled():
-    return not tc.truthy_off(os.environ.get("TRIO_TRAIN", "1"))
+    """Automatic runs need consent: only an explicit TRIO_TRAIN=1 in the config file written by `trio setup`
+    turns them on. The environment can only switch them off."""
+    if tc.truthy_off(os.environ.get("TRIO_TRAIN", "1")):
+        return False
+    return tc.load_config().get("TRIO_TRAIN", "").strip() == "1"
 
 
 def interval_seconds():
@@ -436,7 +453,7 @@ def default_teachers(arg=None):
 def auto_ready(root):
     """Why an automatic run would not start now, or None when it should."""
     if not auto_enabled():
-        return "TRIO_TRAIN is off"
+        return "background training is off (enable it with `trio setup --train`)"
     if os.environ.get("TRIO_ON_START"):
         return "TRIO_ON_START is set and used instead"
     if not tc.is_git_repo(root):
@@ -519,7 +536,7 @@ def do_train(root, args, auto=False):
             note(f"trio train: no earlier run matches '{args.replay}'")
             return 1
         recs = read_log(prev)
-        tasks = [r["task"] for r in recs if r.get("type") == "task" and r.get("task")]
+        tasks = [r["task"] for r in recs if r.get("type") == "task" and r.get("task") and not tc.guard_outbound(r["task"])]
         summ = [r for r in recs if r.get("type") == "summary"]
         before = summ[-1] if summ else {}
         if before.get("overall") is None:
@@ -562,6 +579,8 @@ def do_train(root, args, auto=False):
                   dry_run=args.dry_run, replay=replay_of)
         for i, t in enumerate(tasks):
             log.write("task", i=i, task=t)
+        note("trio train: short excerpts of this repo's tracked text files (never secret-looking ones) are sent "
+             f"to: {', '.join(names)}")
         note(f"trio train: {len(tasks)} task(s), teachers {', '.join(names)}"
              + ("  [dry run]" if args.dry_run else ""))
         summary = run_train(root, tasks, teachers, log, args.dry_run, save_lessons=not replay_of)

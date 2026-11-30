@@ -21,9 +21,10 @@ import sys
 
 def num(value):
     try:
-        return float(value)
+        f = float(value)
     except (TypeError, ValueError):
         return None
+    return f if f == f and f not in (float("inf"), float("-inf")) else None
 
 
 def short(tokens):

@@ -34,7 +34,7 @@ not on your PATH. Running it again updates.
 | Command | What it does |
 |---|---|
 | `trio [-w] [--fresh] [dir or name]` | Opens (or re-attaches to) a tmux session with Claude, Grok, Gemini, Codex (only when `codex` is installed), a local-model pane and a command strip. A pane whose CLI is missing is a plain shell. With Codex the right half is two columns (Grok over Codex, Gemini over the local model); without it the layout is Claude | Grok / Gemini / local. Bare `trio` uses the repo you are in, else the one you used last. `trio name` finds a folder by name under `TRIO_REPOS`. `-w` gives Grok, Gemini and Codex (`codex --worktree`) their own git worktrees so two agents never edit one checkout. |
-| `trio setup [--yes]` | Detects your CLIs and local models, asks up to four questions, shows the change, writes the config, and prints the MCP add-commands. `--yes` (or no terminal) takes every default. |
+| `trio setup [--yes] [--train] [--no-status]` | Detects your CLIs and local models, asks up to four questions (name, local model, background training, status rows), shows the change, writes the config, and prints the MCP add-commands. `--yes` takes every default but never turns on background training; `--train` is the explicit opt-in for that. With no terminal and no `--yes` it changes only the trio config, not your agents' settings. |
 | `trio doctor` | Same detection, changes nothing. Exit 0 when at least one cloud CLI and tmux are usable. |
 | `team "task"` | A router picks the kind of task, a lead and a reviewer. The lead works headlessly, a reviewer from another model family checks it, the lead revises once. `team -n "task"` shows the routing only. |
 | `gask`, `xask`, `cask "question"` | One-shot, read-only answers from Gemini, Grok and Codex. Pipe a file in: `git diff | xask "review this"`. |
@@ -64,6 +64,11 @@ not on your PATH. Running it again updates.
 Each call has a timeout (`TRIO_MCP_TIMEOUT`, default 600 s; `TRIO_MCP_TEAM_TIMEOUT` for `team_run`,
 default 3000 s), the child process is killed when it runs out, and output is capped at 100,000
 characters.
+
+A tool call's `cwd` must be inside the folder where `trio-mcp` was started, or inside a folder listed in
+`TRIO_REPOS` or `TRIO_MCP_ROOTS` (colon separated). Paths are compared after resolving symlinks and
+`..`; anything else is refused with an error. Without `cwd` the start folder is used. This stops an
+agent that talks to trio from pointing a cloud CLI at, say, `~/.ssh`.
 
 Register it once with the agent you already use:
 
@@ -119,10 +124,21 @@ defaults and two teachers, plus N free local calls.
 **Privacy.** The task prompts, the local model's answers and the excerpts leave your machine to the
 teacher CLIs you installed. Teachers run in an empty folder and only see what trio sends.
 
-**Automatic.** When a `trio` session starts in a git repo and a local model plus at least one teacher
-are available, a run starts in the background `auto` window, at most once per `TRIO_TRAIN_EVERY_HOURS`
-(default 20) per repo, never two at once. `TRIO_TRAIN=0` turns it off. If you set `TRIO_ON_START` it
-is used instead and the built-in run does not start.
+**Every prompt is checked first.** Whatever goes to a teacher (task excerpts, the local model's answer,
+the merge request) passes one check that refuses text containing a literal credential (variables such as
+`DB_PASSWORD = "..."`, `client_secret: ...`, URLs with `user:pass@`, bearer tokens, private-key headers,
+well-known token prefixes). A blocked task is skipped and logged; it is not sent. Config-like files
+(`*.yaml`, `*.json`, `*.toml`, `*.ini`, anything named config or settings) are never excerpted. This is
+a safety net, not a guarantee: keep secrets out of tracked files.
+
+**Automatic, only after you agree.** Background training is off until you run `trio setup --train` (or
+answer yes to the setup question), which writes `TRIO_TRAIN=1` to the config after telling you that short
+excerpts of the repo's tracked files go to your teacher CLIs. With that on, a `trio` session in a git
+repo with a local model and at least one teacher starts a run in the background `auto` window, at most
+once per `TRIO_TRAIN_EVERY_HOURS` (default 20) per repo, never two at once. `TRIO_TRAIN=0` in the
+environment turns it off; an environment value of 1 cannot turn it on. If you set `TRIO_ON_START` it is
+used instead and the built-in run does not start. A manual `trio train` always works and prints the same
+one-line notice about what is sent.
 
 ## Context % and tokens in every agent
 
@@ -158,13 +174,14 @@ as data and never executed. **An environment variable of the same name always wi
 | `TEAM_CLAUDE_MODEL` | `sonnet` | Model alias for Claude steps |
 | `TRIO_REPOS` | `~/Documents/GitHub:~/code:~/src:~/Developer` | Where `trio <name>` looks |
 | `TRIO_TEACHERS` | installed ones of grok, gemini, codex, claude | Teachers for `trio train` |
-| `TRIO_TRAIN` | `1` | `0` = never train automatically |
+| `TRIO_TRAIN` | unset (off) | `1` (written by `trio setup --train`) lets sessions train in the background; `0` in the environment forces it off |
 | `TRIO_TRAIN_EVERY_HOURS` | `20` | Minimum gap between automatic runs per repo |
 | `TRIO_LOCAL_CMD` | `kai` if installed, else `lask -i` if a local model answers, else a shell | Fourth pane |
 | `TRIO_ON_START` | unset | Command run once in a background `auto` window when a session is created (replaces auto-training) |
 | `TRIO_STATUS` | `1` | `0` = `trio setup` leaves the agents' status rows alone |
 | `TRIO_STATUS_WARN`, `TRIO_STATUS_CRIT` | `50`, `80` | Context % where the status row warns / says compact now |
 | `TRIO_LESSONS_MAX_BYTES` | `6000` | Most lesson text injected into one prompt, newest first |
+| `TRIO_MCP_ROOTS` | unset | Extra folders (besides the start folder and `TRIO_REPOS`) the MCP tools may run in |
 | `TRIO_MCP_TIMEOUT`, `TRIO_MCP_TEAM_TIMEOUT` | `600`, `3000` | MCP tool timeouts in seconds |
 | `TEAM_CODEX_MODEL` | CLI default | Model for Codex steps |
 | `GASK_MODEL`, `XASK_MODEL`, `CASK_MODEL` | CLI default | Model for `gask` / `xask` / `cask` |

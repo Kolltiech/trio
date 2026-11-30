@@ -8,6 +8,7 @@ TRIO_CODEX_CONFIG, TRIO_GEMINI_SETTINGS.
 import json
 import os
 import re
+import shlex
 import shutil
 import time
 from pathlib import Path
@@ -83,7 +84,7 @@ def _claude(path, cmd, apply):
     if not apply:
         return "off", ""
     backup(path)
-    data["statusLine"] = {"type": "command", "command": cmd}
+    data["statusLine"] = {"type": "command", "command": shlex.quote(cmd)}
     _write_json(path, data)
     return "enabled", str(path)
 
@@ -119,7 +120,9 @@ def _parse_toml(text):
 
 
 def _toml_edit(path, apply, find_existing, make_new):
-    text = path.read_text() if path.exists() else ""
+    text = path.read_bytes().decode() if path.exists() else ""
+    crlf = "\r\n" in text
+    text = text.replace("\r\n", "\n")
     try:
         parsed = _parse_toml(text)
     except Exception:
@@ -134,16 +137,17 @@ def _toml_edit(path, apply, find_existing, make_new):
         return "left alone", "could not edit safely (unusual layout)"
     bak = backup(path)
     path.parent.mkdir(parents=True, exist_ok=True)
-    path.write_text(new_text)
+    path.write_bytes((new_text.replace("\n", "\r\n") if crlf else new_text).encode())
     ok = True
     if tomllib is not None:
         try:
-            ok = check(_parse_toml(path.read_text()))
+            ok = check(_parse_toml(new_text))
         except Exception:
             ok = False
     if not ok:
         if bak:
             shutil.copy2(bak, path)
+            bak.unlink()                                 # nothing changed, so no stray backup
         else:
             path.unlink()
         return "left alone", "edit did not re-parse; restored your file"
@@ -198,7 +202,8 @@ def status_for(cli, apply=False):
     if shutil.which(cli) is None:
         return "not installed", ""
     try:
-        return HANDLERS[cli](config_path(cli), statusline_command(), apply)
+        # a symlinked config (stow, chezmoi, dotfiles repo) is edited where it really lives, never replaced
+        return HANDLERS[cli](Path(os.path.realpath(config_path(cli))), statusline_command(), apply)
     except OSError as e:
         return "left alone", f"could not write: {e}"
 

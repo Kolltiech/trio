@@ -35,12 +35,20 @@ Options
   --in-place            build in the current folder instead of a new worktree
   -q, --quiet           no progress lines
 
+Settings may also live in ${XDG_CONFIG_HOME:-~/.config}/trio/config (`trio setup`); an environment
+variable of the same name wins.
 Env: TEAM_OWNER (your name, used in the rules given to agents), TEAM_CLAUDE_MODEL (default sonnet),
 TEAM_LOCAL_URL / TEAM_LOCAL_MODEL (Ollama endpoint and model for "kai"; default http://127.0.0.1:11434, qwen2.5-coder), TEAM_HOME (default ~/.team). Every run is logged under
 ~/.team/runs/<time>-<slug>/.
 """
 import json, os, re, shutil, subprocess, sys, tempfile, threading, time, urllib.request
 from pathlib import Path
+
+try:   # shared settings file + lessons (installed next to this script); team still works without them
+    import trio_common
+    trio_common.apply_config()
+except ImportError:
+    trio_common = None
 
 AGENTS = ("claude", "grok", "gemini", "kai")
 KINDS = ("draft", "research", "answer", "review", "build")
@@ -151,6 +159,10 @@ def run_agent(agent, prompt, cwd, edit=False, label=""):
     if agent == "kai":
         if edit:
             return "", "KAI (local model) is not allowed to edit files"
+        if trio_common is not None:
+            lessons = trio_common.lessons_context(trio_common.project_root(cwd))
+            if lessons:   # what `trio train` learned about this repo; nothing changes when there is none
+                prompt = lessons + "\n\n" + prompt
         if len(prompt) > KAI_MAX_CHARS:
             return "", f"too large for the local model ({len(prompt)} chars)"
         body = json.dumps({"model": LOCAL_MODEL, "prompt": prompt, "stream": False,

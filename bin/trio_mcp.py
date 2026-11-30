@@ -1,7 +1,7 @@
 """trio-mcp: an MCP server (stdio, JSON-RPC 2.0, standard library only) that lets any MCP-capable agent
 ask the other agents installed on this machine.
 
-Tools: ask_gemini, ask_grok, ask_claude, ask_local (local model with lessons), team_plan, team_run.
+Tools: ask_gemini, ask_grok, ask_codex, ask_claude, ask_local (local model with lessons), team_plan, team_run.
 Add it to your agent, for example:   claude mcp add --scope user trio -- trio-mcp
 
 Only protocol JSON goes to stdout; logs go to stderr. A tool whose CLI is not installed is not listed.
@@ -37,6 +37,8 @@ TOOLS = {
                    "lookups, when you want only the conclusion back in your context." + PRIVACY, ASK_SCHEMA),
     "ask_grok": ("Ask Grok (xAI). Best for a second opinion or an independent review from a different model "
                  "family than yours." + PRIVACY, ASK_SCHEMA),
+    "ask_codex": ("Ask Codex (OpenAI). Best for a second opinion, code review or a build-minded read of a "
+                  "repo from a different model family than yours." + PRIVACY, ASK_SCHEMA),
     "ask_claude": ("Ask Claude (Anthropic). Best for careful reasoning, design and security questions when you "
                    "are not Claude." + PRIVACY, ASK_SCHEMA),
     "ask_local": ("Ask the local model (Ollama) on this machine. Free and private to this machine, with this "
@@ -58,11 +60,11 @@ TOOLS = {
                      "task": {"type": "string", "description": "The task, in plain words."},
                      "cwd": {"type": "string", "description": "Absolute folder of the repo (default: server's folder)."},
                      "kind": {"type": "string", "enum": ["draft", "research", "answer", "review", "build"]},
-                     "lead": {"type": "string", "enum": ["claude", "grok", "gemini", "kai"]},
-                     "reviewer": {"type": "string", "enum": ["claude", "grok", "gemini", "none"]}},
+                     "lead": {"type": "string", "enum": ["claude", "grok", "gemini", "codex", "kai"]},
+                     "reviewer": {"type": "string", "enum": ["claude", "grok", "gemini", "codex", "none"]}},
                   "required": ["task"]}),
 }
-CLI_FOR = {"ask_gemini": "gemini", "ask_grok": "grok", "ask_claude": "claude"}
+CLI_FOR = {"ask_gemini": "gemini", "ask_grok": "grok", "ask_codex": "codex", "ask_claude": "claude"}
 
 
 def log(msg):

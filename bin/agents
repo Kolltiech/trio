@@ -5,6 +5,8 @@
 #   trio my-repo     a folder with that name (or starting with it) under $TRIO_REPOS
 #                   (default ~/Documents/GitHub:~/code:~/src:~/Developer)
 # One tmux window with Claude, Grok, Gemini, a local-model pane and a TEAM command strip, all in <dir>.
+# A CODEX pane is added when `codex` is installed (middle column under Grok; Gemini and the local model form the
+# right column). Without codex the layout is the classic Claude | Grok / Gemini / local one.
 # Panes whose CLI is not installed start as a plain shell. TRIO_LOCAL_CMD sets the fourth pane's command
 # (default: `kai` if installed, else `lask -i` if a local model answers, else a plain shell).
 # Settings live in ${XDG_CONFIG_HOME:-~/.config}/trio/config (see `trio setup`); an environment variable wins.
@@ -32,7 +34,7 @@ trio_load_config() {
     [[ "$line" == *=* ]] || continue
     k="${line%%=*}"; v="${line#*=}"
     k="${k//[[:space:]]/}"
-    [[ "$k" == (TRIO|TEAM|GASK|XASK|LASK)_[A-Z0-9_]## ]] || continue
+    [[ "$k" == (TRIO|TEAM|GASK|XASK|CASK|LASK)_[A-Z0-9_]## ]] || continue
     v="${v##[[:space:]]##}"; v="${v%%[[:space:]]##}"
     if [[ ${#v} -ge 2 && ( ( "${v[1]}" == '"' && "${v[-1]}" == '"' ) || ( "${v[1]}" == "'" && "${v[-1]}" == "'" ) ) ]]; then v="${v[2,-2]}"; fi
     [[ -z "${(P)k+x}" ]] && export "$k=$v"
@@ -51,13 +53,13 @@ case "$1" in
     [[ -n "$exe" ]] || { echo "trio: trio-$sub is not installed (re-run install.sh)" >&2; exit 1; }
     exec "$exe" "$@" ;;
 esac
-LAYOUT=3   # bump when the pane layout changes
+LAYOUT=4   # bump when the pane layout changes (a session with a Codex pane is "${LAYOUT}c")
 worktree=0; fresh=0
 while [[ "$1" == -* ]]; do
   case "$1" in
     -w) worktree=1 ;;
     --fresh) fresh=1 ;;
-    -h|--help) sed -n '2,22p' "$0" | sed 's/^# \{0,1\}//'; exit 0 ;;
+    -h|--help) sed -n '2,24p' "$0" | sed 's/^# \{0,1\}//'; exit 0 ;;
     *) echo "trio: unknown option $1" >&2; exit 2 ;;
   esac
   shift
@@ -92,13 +94,16 @@ dir="$(cd "$arg" 2>/dev/null && pwd)" || { echo "trio: no such directory: $arg" 
 mkdir -p "${last_file:h}" && print -r -- "$dir" > "$last_file"
 name="ai-$(basename "$dir" | tr -c 'A-Za-z0-9_-' '-' | sed 's/-*$//')"
 
+have_codex=0; command -v codex >/dev/null && have_codex=1
+layout_id="$LAYOUT"; (( have_codex )) && layout_id="${LAYOUT}c"
+
 attach() {
   if [[ -n "$TMUX" ]]; then tmux switch-client -t "=$name"; else tmux attach-session -t "=$name"; fi
 }
 
 if tmux has-session -t "=$name" 2>/dev/null; then
   have=$(tmux show-options -qv -t "=$name" @trio_layout 2>/dev/null)
-  if (( ! fresh )) && [[ "$have" != "$LAYOUT" ]] && [[ -t 0 ]]; then
+  if (( ! fresh )) && [[ "$have" != "$layout_id" ]] && [[ -t 0 ]]; then
     # a session from an older trio: offer the new layout rather than silently showing the old one
     read -q "?trio: '$name' was opened by an older version. Rebuild it with the current layout? This closes the agents running in it. [y/N] " && fresh=1
     echo
@@ -123,11 +128,17 @@ claude_pane=$(tmux new-session -d -s "$name" -n agents -c "$dir" -x "$cols" -y "
   || { echo "trio: could not start tmux session" >&2; exit 1; }
 team_pane=$(tmux split-window -t "$claude_pane" -v -f -l 9 -c "$dir" -P -F '#{pane_id}')
 grok_pane=$(tmux split-window -t "$claude_pane" -h -l 50% -c "$dir" -P -F '#{pane_id}')
-gemini_pane=$(tmux split-window -t "$grok_pane" -v -l 66% -c "$dir" -P -F '#{pane_id}')
-kai_pane=$(tmux split-window -t "$gemini_pane" -v -l 50% -c "$dir" -P -F '#{pane_id}')
+if (( have_codex )); then
+  gemini_pane=$(tmux split-window -t "$grok_pane" -h -l 50% -c "$dir" -P -F '#{pane_id}')
+  codex_pane=$(tmux split-window -t "$grok_pane" -v -l 50% -c "$dir" -P -F '#{pane_id}')
+  kai_pane=$(tmux split-window -t "$gemini_pane" -v -l 50% -c "$dir" -P -F '#{pane_id}')
+else
+  gemini_pane=$(tmux split-window -t "$grok_pane" -v -l 66% -c "$dir" -P -F '#{pane_id}')
+  kai_pane=$(tmux split-window -t "$gemini_pane" -v -l 50% -c "$dir" -P -F '#{pane_id}')
+fi
 
 tmux set-option -t "$name" mouse on
-tmux set-option -t "$name" @trio_layout "$LAYOUT"
+tmux set-option -t "$name" @trio_layout "$layout_id"
 tmux set-option -t "$name" history-limit 20000
 tmux set-option -w -t "${name}:agents" pane-border-status top
 tmux set-option -w -t "${name}:agents" pane-border-format ' #{@label} '
@@ -137,6 +148,7 @@ tmux set-option -w -t "${name}:agents" allow-rename off
 tmux set-option -p -t "$claude_pane" @label 'CLAUDE · lead: specs, architecture, prod, final review'
 tmux set-option -p -t "$grok_pane"   @label 'GROK · builder / independent reviewer'
 tmux set-option -p -t "$gemini_pane" @label 'GEMINI · bulk reading / research'
+(( have_codex )) && tmux set-option -p -t "$codex_pane" @label 'CODEX · builder / independent reviewer'
 tmux set-option -p -t "$kai_pane"    @label 'LOCAL · free local model'
 tmux set-option -p -t "$team_pane"   @label 'TEAM · type:  team "your task"   (also: gask, xask, git)'
 
@@ -149,6 +161,7 @@ fi
 command -v claude >/dev/null && tmux send-keys -t "$claude_pane" 'claude' C-m
 command -v grok   >/dev/null && tmux send-keys -t "$grok_pane" "grok$wt" C-m
 command -v gemini >/dev/null && tmux send-keys -t "$gemini_pane" "gemini$wt" C-m
+(( have_codex )) && tmux send-keys -t "$codex_pane" "codex${wt:+ --worktree}" C-m
 [[ -n "$local_cmd" ]] && tmux send-keys -t "$kai_pane" "$local_cmd" C-m
 
 # optional start-up chores, out of the way in their own window. TRIO_ON_START (your own script) wins;

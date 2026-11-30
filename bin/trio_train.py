@@ -11,7 +11,7 @@ What a run does
              dropped). Or give your own with --task-file (one task per line, or a JSON list), or repeat an
              earlier run's tasks with --replay.
   2. Attempt the local model answers each task with its current lessons. No tools, no file writes, no shell.
-  3. Grade   every available teacher (default: whichever of grok, gemini, claude is installed) scores each
+  3. Grade   every available teacher (default: whichever of grok, gemini, codex, claude is installed) scores each
              attempt SCORE: n/10 with corrections and proposed lessons, in parallel. A teacher that is missing,
              times out or gives no parsable score is dropped for the rest of the run (one-line note).
   4. Learn   one teacher call merges all proposals with the current lessons into at most 5 new, general,
@@ -503,7 +503,7 @@ def main(argv=None):
 def do_train(root, args, auto=False):
     names = default_teachers(args.teachers)
     if not names:
-        note("trio train: no teacher available (install and log in to at least one of grok, gemini, claude)")
+        note("trio train: no teacher available (install and log in to at least one of grok, gemini, codex, claude)")
         return 1
     if tc.local_models() is None:
         note(f"trio train: no local model answering at {tc.local_url()} (start Ollama, or set TEAM_LOCAL_URL)")

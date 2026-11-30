@@ -19,6 +19,7 @@ import os, sys, time
 name = os.path.basename(sys.argv[0])
 mode = os.environ.get("STUB_" + name.upper(), "ok")
 argv = sys.argv[1:]
+outfile = argv[argv.index("-o") + 1] if name == "codex" and "-o" in argv else None
 if "--prompt-file" in argv:
     prompt = open(argv[argv.index("--prompt-file") + 1]).read()
 else:
@@ -38,19 +39,25 @@ if mode == "sleep":
     time.sleep(60)
 if mode == "garbage":
     print("I refuse to follow the format"); sys.exit(0)
+def emit(text):
+    if outfile:
+        open(outfile, "w").write(text + "\\n")
+        print("tokens used: 12")        # codex prints a footer on stdout; the answer is the -o file
+    else:
+        print(text)
 if "practice tasks" in prompt:
-    print('["Write a function that adds two numbers.", "Explain what a null check is for."]')
+    emit('["Write a function that adds two numbers.", "Explain what a null check is for."]')
 elif "Reply in EXACTLY this format" in prompt:
-    n = {{"gemini": 6, "grok": 8, "claude": 7}}.get(name, 5)
-    print("SCORE: %d/10\\nCORRECTIONS: be more careful\\nLESSONS:\\n- Prefer small pure functions\\n- Always handle empty input (%s)" % (n, name))
+    n = {{"gemini": 6, "grok": 8, "claude": 7, "codex": 9}}.get(name, 5)
+    emit("SCORE: %d/10\\nCORRECTIONS: be more careful\\nLESSONS:\\n- Prefer small pure functions\\n- Always handle empty input (%s)" % (n, name))
 elif "Merge the proposals" in prompt:
     if mode == "many":
         for i in range(9):
             print("LESSON: Distinct lesson number %d about naming things well" % i)
     else:
-        print("LESSON: Prefer small pure functions\\nLESSON: Always handle empty input before looping")
+        emit("LESSON: Prefer small pure functions\\nLESSON: Always handle empty input before looping")
 else:
-    print("stub answer from " + name)
+    emit("stub answer from " + name)
 '''
 
 

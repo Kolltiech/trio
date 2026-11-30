@@ -13,7 +13,7 @@ trio_load_config() {
     [[ "$line" == *=* ]] || continue
     k="${line%%=*}"; v="${line#*=}"
     k="${k//[[:space:]]/}"
-    [[ "$k" == (TRIO|TEAM|GASK|XASK|LASK)_[A-Z0-9_]## ]] || continue
+    [[ "$k" == (TRIO|TEAM|GASK|XASK|CASK|LASK)_[A-Z0-9_]## ]] || continue
     v="${v##[[:space:]]##}"; v="${v%%[[:space:]]##}"
     if [[ ${#v} -ge 2 && ( ( "${v[1]}" == '"' && "${v[-1]}" == '"' ) || ( "${v[1]}" == "'" && "${v[-1]}" == "'" ) ) ]]; then v="${v[2,-2]}"; fi
     [[ -z "${(P)k+x}" ]] && export "$k=$v"

@@ -20,13 +20,13 @@ from pathlib import Path
 
 DEFAULT_LOCAL_URL = "http://127.0.0.1:11434"
 DEFAULT_LOCAL_MODEL = "qwen2.5-coder"
-CLOUD_CLIS = ("claude", "grok", "gemini")
-TEACHER_ORDER = ("grok", "gemini", "claude")
+CLOUD_CLIS = ("claude", "grok", "gemini", "codex")
+TEACHER_ORDER = ("grok", "gemini", "codex", "claude")
 OUTPUT_CAP = 100_000
 
 # Keys the config file may set. Only names with these prefixes are ever exported, so a config file
 # cannot override PATH, HOME, LD_PRELOAD and the like.
-ALLOWED_PREFIXES = ("TRIO_", "TEAM_", "GASK_", "XASK_", "LASK_")
+ALLOWED_PREFIXES = ("TRIO_", "TEAM_", "GASK_", "XASK_", "CASK_", "LASK_")
 KEY_RE = re.compile(r"^[A-Z][A-Z0-9_]*$")
 
 # (key, description) in the order they are written to a new config file
@@ -367,6 +367,19 @@ def oneshot(agent, prompt, cwd=None, timeout=600):
             os.chmod(tmp, 0o600)
             cmd = ["grok", "--permission-mode", "plan", "--output-format", "plain", "--prompt-file", tmp]
             out, err, rc = run_command(cmd, None, cwd, timeout)
+        elif agent == "codex":
+            fd, tmp = tempfile.mkstemp(prefix="trio_codex_", suffix=".txt")
+            os.close(fd)
+            os.chmod(tmp, 0o600)
+            cmd = ["codex", "exec", "-s", "read-only", "--skip-git-repo-check", "--ephemeral", "-o", tmp]
+            if env("TEAM_CODEX_MODEL"):
+                cmd += ["-m", env("TEAM_CODEX_MODEL")]
+            cmd.append("-")                       # prompt on stdin; the answer is read from the -o file
+            out, err, rc = run_command(cmd, prompt, cwd, timeout)
+            try:
+                out = Path(tmp).read_text()       # stdout also carries a token footer: not the answer
+            except OSError:
+                out = ""
         else:
             cmd = ["claude", "--print", "--output-format", "text", "--model",
                    env("TEAM_CLAUDE_MODEL", "sonnet"), "--permission-mode", "plan"]
@@ -414,6 +427,7 @@ def read_piped():
 INSTALL_HINTS = {
     "claude": "npm install -g @anthropic-ai/claude-code",
     "gemini": "npm install -g @google/gemini-cli",
+    "codex": "brew install --cask codex  (or: npm i -g @openai/codex), then log in",
     "grok": "install xAI's Grok Build CLI (see x.ai), then log in",
     "ollama": "install from https://ollama.com, then `ollama pull <model>`",
     "tmux": "brew install tmux  (or: apt install tmux)",
@@ -422,5 +436,5 @@ INSTALL_HINTS = {
 
 
 def detect():
-    tools = {n: shutil.which(n) for n in ("claude", "grok", "gemini", "ollama", "tmux", "git")}
+    tools = {n: shutil.which(n) for n in ("claude", "grok", "gemini", "codex", "ollama", "tmux", "git")}
     return {"tools": tools, "models": local_models()}

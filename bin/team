@@ -28,8 +28,8 @@ Options
   -n, --plan            show the routing and stop
   -C DIR                run in DIR (default: current folder)
   --kind K              draft | research | answer | review | build
-  --lead A              claude | grok | gemini | kai
-  --reviewer A          claude | grok | gemini | none
+  --lead A              claude | grok | gemini | codex | kai
+  --reviewer A          claude | grok | gemini | codex | none
   --no-review           skip the review step
   --rounds N            revision rounds after a FIX verdict (default 1, max 3)
   --in-place            build in the current folder instead of a new worktree
@@ -50,7 +50,7 @@ try:   # shared settings file + lessons (installed next to this script); team st
 except ImportError:
     trio_common = None
 
-AGENTS = ("claude", "grok", "gemini", "kai")
+AGENTS = ("claude", "grok", "gemini", "codex", "kai")
 KINDS = ("draft", "research", "answer", "review", "build")
 LOCAL_URL = os.environ.get("TEAM_LOCAL_URL", "http://127.0.0.1:11434")
 LOCAL_MODEL = os.environ.get("TEAM_LOCAL_MODEL", "qwen2.5-coder")
@@ -152,6 +152,22 @@ def run_agent(agent, prompt, cwd, edit=False, label=""):
             return _run(cmd, cwd, None, timeout, label)
         finally:
             os.unlink(tmp)
+    if agent == "codex":
+        # prompt on stdin; the answer is the -o file (stdout carries a token footer). Never danger-full-access.
+        fd, tmp = tempfile.mkstemp(prefix="team_codex_", suffix=".txt")
+        os.close(fd)
+        os.chmod(tmp, 0o600)
+        try:
+            cmd = ["codex", "exec", "-s", "workspace-write" if edit else "read-only", "--skip-git-repo-check",
+                   "--ephemeral", "-C", str(cwd), "-o", tmp, "-"]
+            out, err = _run(cmd, cwd, prompt, timeout, label)
+            try:
+                ans = Path(tmp).read_text().strip()
+            except OSError:
+                ans = ""
+            return (ans, "") if ans else ("", err or "codex returned no answer")
+        finally:
+            os.unlink(tmp)
     if agent == "claude":
         cmd = ["claude", "--print", "--output-format", "text", "--model", CLAUDE_MODEL,
                "--permission-mode", "auto" if edit else "plan"]
@@ -179,7 +195,7 @@ def run_agent(agent, prompt, cwd, edit=False, label=""):
 
 
 def run_with_fallback(agent, prompt, cwd, edit, label, exclude=()):
-    order = [agent] + [a for a in ("grok", "gemini", "claude") if a != agent and a not in exclude]
+    order = [agent] + [a for a in ("grok", "codex", "gemini", "claude") if a != agent and a not in exclude]
     for a in order:
         if not available(a):
             say(f"{a} is not available, skipping")
@@ -196,8 +212,8 @@ def run_with_fallback(agent, prompt, cwd, edit, label, exclude=()):
 
 ROUTER_PROMPT = """You are the dispatcher for a team of four AI agents on one developer's Mac. Decide who handles
 the task. Reply with ONE JSON object and nothing else:
-{"kind": "draft|research|answer|review|build", "lead": "claude|grok|gemini|kai",
- "reviewer": "claude|grok|gemini|none", "reason": "<one short sentence>"}
+{"kind": "draft|research|answer|review|build", "lead": "claude|grok|gemini|codex|kai",
+ "reviewer": "claude|grok|gemini|codex|none", "reason": "<one short sentence>"}
 
 Kinds:
 - draft: produce text from material already in the task (commit message, docs/help text, translation, summary of
@@ -212,6 +228,8 @@ Rules:
   billing/Stripe, access policies, secrets, database migrations/schema) or an architecture decision; then the
   reviewer is grok.
 - lead and reviewer must differ.
+- codex (OpenAI) can lead or review any build, review or research task, but use it only when the task names it;
+  the defaults above stay as they are.
 
 Task:
 """
@@ -234,7 +252,7 @@ def heuristic_route(task, has_input):
 
 def route(task, has_input, cwd):
     plan = None
-    for a in ("gemini", "grok"):
+    for a in ("gemini", "grok", "codex"):
         if not available(a):
             continue
         say(f"→ {a}: routing")
@@ -264,7 +282,7 @@ def enforce(plan, task, args, has_input):
         plan["kind"] = "answer"
     if plan.get("lead") not in AGENTS:
         plan["lead"] = "gemini"
-    if plan.get("reviewer") not in ("claude", "grok", "gemini", "none"):
+    if plan.get("reviewer") not in ("claude", "grok", "gemini", "codex", "none"):
         plan["reviewer"] = "none"
     if args.kind:
         plan["kind"] = args.kind
@@ -288,7 +306,7 @@ def enforce(plan, task, args, has_input):
     if args.no_review:
         plan["reviewer"] = "none"
     if plan["reviewer"] == plan["lead"]:
-        plan["reviewer"] = next(a for a in ("grok", "gemini", "claude") if a != plan["lead"])
+        plan["reviewer"] = next(a for a in ("grok", "gemini", "codex", "claude") if a != plan["lead"])
     if plan["kind"] in ("build", "review") and plan["reviewer"] == "none" and not args.no_review:
         plan["reviewer"] = "gemini" if plan["lead"] != "gemini" else "grok"
     plan["sensitive"] = sensitive
@@ -483,7 +501,7 @@ def main():
     ap.add_argument("-C", dest="dir", default=".")
     ap.add_argument("--kind", choices=KINDS)
     ap.add_argument("--lead", choices=AGENTS)
-    ap.add_argument("--reviewer", choices=("claude", "grok", "gemini", "none"))
+    ap.add_argument("--reviewer", choices=("claude", "grok", "gemini", "codex", "none"))
     ap.add_argument("--no-review", action="store_true")
     ap.add_argument("--rounds", type=int, default=1)
     ap.add_argument("--in-place", action="store_true")

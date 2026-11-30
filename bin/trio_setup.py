@@ -2,7 +2,7 @@
 trio doctor            the same detection, read-only (also: trio setup --check)
 
   --yes     take every default, ask nothing (also what happens when there is no terminal)
-  --check   change nothing; exit 0 if at least one cloud CLI (claude, grok, gemini) and tmux are usable
+  --check   change nothing; exit 0 if at least one cloud CLI (claude, grok, gemini, codex) and tmux are usable
 
 Config: ${XDG_CONFIG_HOME:-~/.config}/trio/config, plain KEY=value lines. An environment variable of
 the same name always wins over the file. Re-running keeps your existing values as the defaults and
@@ -22,7 +22,7 @@ MCP_HELP = """To let your other agents call trio as tools (MCP server `trio-mcp`
   Claude Code   claude mcp add --scope user trio -- trio-mcp
   Gemini CLI    gemini mcp add --scope user trio trio-mcp
   Cursor        add to ~/.cursor/mcp.json:  {"mcpServers": {"trio": {"command": "trio-mcp"}}}
-  Codex         add to ~/.codex/config.toml:  [mcp_servers.trio]  then  command = "trio-mcp\""""
+  Codex         codex mcp add trio -- trio-mcp"""
 
 
 def report(d, out=sys.stdout):
@@ -91,7 +91,7 @@ def main(argv=None):
     if check:
         good = is_ok(d)
         print("\nok: at least one cloud CLI and tmux are usable" if good else
-              "\nnot ready: need at least one of claude/grok/gemini plus tmux")
+              "\nnot ready: need at least one of claude/grok/gemini/codex plus tmux")
         return 0 if good else 1
 
     interactive = not yes and sys.stdin is not None and sys.stdin.isatty()
@@ -157,5 +157,5 @@ def main(argv=None):
     print("\nNext:  trio   (opens your agents in this repo)    trio doctor   (check again)\n")
     print(MCP_HELP)
     if not ok_cloud:
-        print("\nNote: no cloud CLI found yet. Install at least one of claude, grok, gemini and log in.")
+        print("\nNote: no cloud CLI found yet. Install at least one of claude, grok, gemini, codex and log in.")
     return 0

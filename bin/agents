@@ -1,5 +1,5 @@
 #!/bin/zsh
-# trio [-w] [--fresh] [dir|name]   (long name: agents)
+# trio [-w] [--fresh] [--new] [dir|name]   (long name: agents)
 # trio help                          the cheat sheet (also: /trio inside an agent)
 # trio setup | doctor | train | mcp   one-time setup, health check, local-model training, MCP server
 # trio layout "claude | codex grok | gemini local"   put the panes where you want them (columns left to
@@ -21,6 +21,8 @@
 #             so two agents never edit the same checkout). Without -w they share the checkout: fine
 #             for reading, reviewing and research.
 #   --fresh   close the existing session for this folder and build a new one (ends the agents in it)
+#   --new     open another session for a folder that already has one (also offered when you run trio and
+#             the session is already on screen in another window)
 # Re-running for the same dir re-attaches to the existing session.
 # TRIO_ON_START="command" runs once, in a second tmux window named "auto", each time a session is
 # created (not on re-attach): use it for start-up chores. Look at it with Ctrl-b 1, back with Ctrl-b 0.
@@ -59,6 +61,7 @@ START
   trio <name>               open a repo by name, e.g.  trio my-app
   trio -w                   give the other agents their own git worktrees (use when they will edit)
   trio --fresh              close this folder's session and start a new one
+  trio --new                a second session for a folder that is already open
   trio setup | trio doctor  one-time setup · check what is installed
 
 IN THE TEAM STRIP (bottom pane)
@@ -152,12 +155,14 @@ case "$1" in
     exec "$exe" "$@" ;;
 esac
 LAYOUT=4   # bump when the pane layout changes (a session with a Codex pane is "${LAYOUT}c")
-worktree=0; fresh=0
+worktree=0; fresh=0; another=0
+orig_args=("$@")
 while [[ "$1" == -* ]]; do
   case "$1" in
     -w) worktree=1 ;;
     --fresh) fresh=1 ;;
-    -h|--help) trio_help; echo; echo "Options and settings in full:"; sed -n '2,31p' "$0" | sed 's/^# \{0,1\}//'; exit 0 ;;
+    -n|--new) another=1 ;;
+    -h|--help) trio_help; echo; echo "Options and settings in full:"; sed -n '2,33p' "$0" | sed 's/^# \{0,1\}//'; exit 0 ;;
     *) echo "trio: unknown option $1" >&2; exit 2 ;;
   esac
   shift
@@ -199,7 +204,29 @@ attach() {
   if [[ -n "$TMUX" ]]; then tmux switch-client -t "=$name"; else tmux attach-session -t "=$name"; fi
 }
 
+# trio --new: a second (third, ...) session for the same folder, beside the one already open
+if (( another )) && tmux has-session -t "=$name" 2>/dev/null; then
+  n=2; while tmux has-session -t "=${name}-$n" 2>/dev/null; do (( n++ )); done
+  name="${name}-$n"
+  (( worktree )) || echo "trio: note: this session shares the folder with the one already open; use -w if both will edit files" >&2
+fi
+
 if tmux has-session -t "=$name" 2>/dev/null; then
+  # Already open and on screen somewhere else: say so and offer the choices instead of silently jumping there
+  if (( ! fresh )) && [[ -t 0 && -t 1 && -z "$TMUX" ]] \
+     && [[ "$(tmux display-message -p -t "=${name}:" '#{session_attached}' 2>/dev/null)" == <1-> ]]; then
+    echo "trio: ${name#ai-} is already open in another window."
+    echo "  Enter         join it here (both windows show the same session)"
+    echo "  n             new, separate session in the same folder"
+    echo "  a repo name   open that repo instead, e.g.  my-app"
+    read "choice?> "
+    case "$choice" in
+      "") ;;
+      n|N|new) exec "$0" --new "${orig_args[@]}" ;;
+      *) flags=(); for a in "${orig_args[@]}"; do [[ "$a" == -* ]] && flags+=("$a"); done
+         exec "$0" "${flags[@]}" "$choice" ;;
+    esac
+  fi
   have=$(tmux show-options -qv -t "=${name}:" @trio_layout 2>/dev/null)   # "=name" alone is not a valid target here
   if (( ! fresh )) && [[ "$have" != "$layout_id" ]] && [[ -t 0 ]]; then
     # a session from an older trio: offer the new layout rather than silently showing the old one

@@ -1,5 +1,6 @@
 #!/bin/zsh
 # trio [-w] [--fresh] [dir|name]   (long name: agents)
+# trio help                          the cheat sheet (also: /trio inside an agent)
 # trio setup | doctor | train | mcp   one-time setup, health check, local-model training, MCP server
 # trio layout "claude | codex grok | gemini local"   put the panes where you want them (columns left to
 #                   right, panes in a column top to bottom) · trio swap claude codex · trio save (after
@@ -49,8 +50,85 @@ trio_load_config() {
 }
 trio_load_config
 
-# subcommands: trio setup | doctor | train | mcp | layout | swap | save | live
+trio_help() {
+  cat <<'EOF'
+trio — several AI agents side by side, working as a team
+
+START
+  trio                      open the repo you are in (else the one used last)
+  trio <name>               open a repo by name, e.g.  trio my-app
+  trio -w                   give the other agents their own git worktrees (use when they will edit)
+  trio --fresh              close this folder's session and start a new one
+  trio setup | trio doctor  one-time setup · check what is installed
+
+IN THE TEAM STRIP (bottom pane)
+  team "task"               the agents plan, do and review one task; builds land on a team/... branch
+  team -n "task"            only show who would do what
+  gask "question" < file    one-shot answer from Gemini   (big reads, whole-repo questions)
+  xask "question" < file    one-shot answer from Grok     (second opinion, diff review)
+  cask "question" < file    one-shot answer from Codex
+  lask "question" < file    one-shot answer from the local model (free) · lask -i to chat
+  trio train                the cloud agents coach the local model on this repo (lessons, not weights)
+
+PANES
+  trio layout "claude | codex grok | gemini local"   columns left to right, panes top to bottom
+  trio layout "claude=40 | codex grok | gemini local" with a column width in percent
+  trio swap claude codex    exchange two panes
+  trio save                 remember sizes after dragging a border
+  trio layout               show the arrangement · trio layout reset  = built-in arrangement
+  trio live                 bring an interactive agent back from a live view
+
+WHAT THE PANES SHOW
+  title "▶ working: ..."     another agent is using this one in the background; the pane shows that call
+  title "last: ✓ ... (48s)"  the last background call and how long it took
+  status row                context %, tokens and when to compact, in each agent
+
+KEYS (tmux)
+  Ctrl-b arrow   move between panes        Ctrl-b z   zoom a pane full screen (again to undo)
+  Ctrl-b d       leave, agents keep running Ctrl-b 1/0 start-up window / back
+  mouse          click a pane, scroll, drag a border
+
+MORE
+  trio mcp                  MCP server, so other tools can call these agents
+  <command> -h              details for any command: trio, team, gask, xask, cask, lask, trio-train
+  /trio                     this sheet from inside an agent (after: trio help --install-commands)
+EOF
+}
+
+# trio help --install-commands: a /trio command for each agent CLI that has a commands folder
+trio_install_commands() {
+  local body='Run the shell command `trio help` and show its output to the user exactly as printed, in a code block. If a question follows, answer it using that help text; otherwise do nothing else.'
+  local wrote=0 f
+  put() {   # put <file> <content>: never replaces a file that differs
+    if [[ -e "$1" ]]; then
+      [[ "$(<"$1")" == "$2" ]] && echo "  already there  $1" || echo "  left alone (different file exists)  $1"
+      return
+    fi
+    mkdir -p "${1:h}" && print -r -- "$2" > "$1" && echo "  added  $1" && wrote=1
+  }
+  [[ -d "$HOME/.claude" ]] && put "$HOME/.claude/commands/trio.md" "---
+description: trio cheat sheet (panes, layout, team, ask helpers, training)
+---
+$body
+
+\$ARGUMENTS"
+  [[ -d "$HOME/.gemini" ]] && put "$HOME/.gemini/commands/trio.toml" "description = \"trio cheat sheet (panes, layout, team, ask helpers, training)\"
+prompt = \"\"\"
+$body
+
+{{args}}
+\"\"\""
+  [[ -d "$HOME/.codex" ]] && put "$HOME/.codex/prompts/trio.md" "$body
+
+\$ARGUMENTS"
+  echo "Claude Code and Gemini: type /trio. Grok reads the Claude command file too. Codex: /prompts:trio (if your version supports custom prompts). Restart an agent to pick it up."
+}
+
+# subcommands: trio help | setup | doctor | train | mcp | layout | swap | save | live
 case "$1" in
+  help)
+    if [[ "$2" == "--install-commands" ]]; then trio_install_commands; else trio_help; fi
+    exit 0 ;;
   live)
     shift
     exe="${0:A:h}/trio-live"; [[ -x "$exe" ]] || exe="$(command -v trio-live)"
@@ -79,7 +157,7 @@ while [[ "$1" == -* ]]; do
   case "$1" in
     -w) worktree=1 ;;
     --fresh) fresh=1 ;;
-    -h|--help) sed -n '2,30p' "$0" | sed 's/^# \{0,1\}//'; exit 0 ;;
+    -h|--help) trio_help; echo; echo "Options and settings in full:"; sed -n '2,31p' "$0" | sed 's/^# \{0,1\}//'; exit 0 ;;
     *) echo "trio: unknown option $1" >&2; exit 2 ;;
   esac
   shift
@@ -170,7 +248,7 @@ tmux set-option -p -t "$grok_pane"   @label 'GROK · builder / independent revie
 tmux set-option -p -t "$gemini_pane" @label 'GEMINI · bulk reading / research'
 (( have_codex )) && tmux set-option -p -t "$codex_pane" @label 'CODEX · builder / independent reviewer'
 tmux set-option -p -t "$kai_pane"    @label 'LOCAL · free local model'
-tmux set-option -p -t "$team_pane"   @label 'TEAM · type:  team "your task"   (also: gask, xask, cask · trio layout / swap / save)'
+tmux set-option -p -t "$team_pane"   @label 'TEAM · type:  team "your task"   ·   trio help  shows every command'
 
 # roles let `trio layout` find the panes; it then applies the saved (or built-in) arrangement and keeps
 # the proportions when the terminal is resized or re-attached

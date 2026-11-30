@@ -31,6 +31,10 @@ not on your PATH. Running it again updates.
 
 ## Commands
 
+`trio help` prints a one-screen cheat sheet of everything below. `trio help --install-commands` adds a
+`/trio` command to each agent CLI you have (Claude Code, Gemini CLI, Codex; Grok reads the Claude one), so
+you can ask for it from inside an agent. It never replaces a command file you already have.
+
 | Command | What it does |
 |---|---|
 | `trio [-w] [--fresh] [dir or name]` | Opens (or re-attaches to) a tmux session with Claude, Grok, Gemini, Codex (only when `codex` is installed), a local-model pane and a command strip. A pane whose CLI is missing is a plain shell. With Codex the right half is two columns (Grok over Codex, Gemini over the local model); without it the layout is Claude | Grok / Gemini / local. Bare `trio` uses the repo you are in, else the one you used last. `trio name` finds a folder by name under `TRIO_REPOS`. `-w` gives Grok, Gemini and Codex (`codex --worktree`) their own git worktrees so two agents never edit one checkout. |

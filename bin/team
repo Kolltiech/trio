@@ -1,0 +1,530 @@
+#!/usr/bin/env python3
+"""team "task"  — one command; Claude, Grok, Gemini and a local Ollama model ("kai") sort it out between them.
+
+  team "why does the sync job retry forever?"        question about the current folder/repo
+  team "add a --json flag to the export command"     build: done on a new branch in a separate worktree
+  git diff main... | team "review this"              piped input is attached to the task
+  team -n "..."                                      show who would do what, run nothing
+
+How it works
+  1. A router (Gemini, else Grok, else built-in rules) picks the kind of task, a lead and a reviewer.
+  2. The lead does the work. For builds it edits files only inside a fresh git worktree on its own branch.
+  3. A reviewer from a different model family checks the result; if it says FIX the lead revises once.
+  4. You get the final answer (stdout) plus, for builds, the branch, the diff stat and merge/discard commands.
+
+Routing defaults (override with --lead / --reviewer / --kind)
+  draft     text from supplied material (commit msg, docs, summaries)   local model "kai" (free)
+  research  whole-repo reading, web lookups                              Gemini, checked by Grok
+  answer    a quick question                                             Gemini
+  review    review code or a diff                                        Grok, second opinion Gemini
+  build     change files                                                 Grok, reviewed by Gemini
+  sensitive auth, billing, RLS, security, migrations, architecture       Claude leads, Grok reviews
+
+Rules every agent is given: work only in the given folder; never push, merge, deploy, apply database
+changes, send messages or upload anything — list those under "Needs @OWNER@" instead. Do not pipe PHI,
+secrets or customer data into this command: Grok and Gemini run in the cloud.
+
+Options
+  -n, --plan            show the routing and stop
+  -C DIR                run in DIR (default: current folder)
+  --kind K              draft | research | answer | review | build
+  --lead A              claude | grok | gemini | kai
+  --reviewer A          claude | grok | gemini | none
+  --no-review           skip the review step
+  --rounds N            revision rounds after a FIX verdict (default 1, max 3)
+  --in-place            build in the current folder instead of a new worktree
+  -q, --quiet           no progress lines
+
+Env: TEAM_OWNER (your name, used in the rules given to agents), TEAM_CLAUDE_MODEL (default sonnet),
+TEAM_LOCAL_URL / TEAM_LOCAL_MODEL (Ollama endpoint and model for "kai"; default http://127.0.0.1:11434, qwen2.5-coder), TEAM_HOME (default ~/.team). Every run is logged under
+~/.team/runs/<time>-<slug>/.
+"""
+import json, os, re, shutil, subprocess, sys, tempfile, threading, time, urllib.request
+from pathlib import Path
+
+AGENTS = ("claude", "grok", "gemini", "kai")
+KINDS = ("draft", "research", "answer", "review", "build")
+LOCAL_URL = os.environ.get("TEAM_LOCAL_URL", "http://127.0.0.1:11434")
+LOCAL_MODEL = os.environ.get("TEAM_LOCAL_MODEL", "qwen2.5-coder")
+CLAUDE_MODEL = os.environ.get("TEAM_CLAUDE_MODEL", "sonnet")
+OWNER = os.environ.get("TEAM_OWNER", "the owner")
+HOME = Path(os.environ.get("TEAM_HOME", str(Path.home() / ".team")))
+READ_TIMEOUT, BUILD_TIMEOUT = 900, 2700
+KAI_MAX_CHARS = 60_000
+DIFF_MAX_CHARS = 150_000
+
+SENSITIVE = re.compile(
+    r"\b(auth(entication|orization)?|login|password|oauth|jwt|token|secret|billing|stripe|payment|invoice|"
+    r"entitlement|rls|polic(y|ies)|permission|security|vulnerab\w*|encrypt\w*|migration|schema|"
+    r"edge function|architecture|phi|hipaa)\b", re.I)
+
+RULES = """Standing rules (from @OWNER@, apply to every agent):
+- Work only inside the working folder you were started in.
+- Never push, merge, deploy, apply database changes, send emails/messages, upload to app stores or spend money.
+  If the task needs any of those, do everything up to that point and list the remaining steps under a
+  heading "Needs @OWNER@".
+- No AI attribution lines in commits. Stage explicit paths; never `git add -A`.
+- Never stop processes by name. Be plain about anything you did not verify."""
+
+QUIET = False
+T0 = time.time()
+
+
+def say(msg):
+    if not QUIET:
+        print(f"\033[2m[{int(time.time() - T0):>4}s]\033[0m {msg}", file=sys.stderr, flush=True)
+
+
+class Ticker:
+    """Shows elapsed seconds on stderr while an agent is working (only on a terminal)."""
+    def __init__(self, label):
+        self.label, self.stop = label, threading.Event()
+        self.on = sys.stderr.isatty() and not QUIET
+
+    def __enter__(self):
+        if self.on:
+            self.t0 = time.time()
+            threading.Thread(target=self._run, daemon=True).start()
+        return self
+
+    def _run(self):
+        while not self.stop.wait(1):
+            print(f"\r        … {self.label} {int(time.time() - self.t0)}s ", end="", file=sys.stderr, flush=True)
+
+    def __exit__(self, *a):
+        self.stop.set()
+        if self.on:
+            print("\r" + " " * 60 + "\r", end="", file=sys.stderr, flush=True)
+
+
+# ---------- agents ----------------------------------------------------------------------------
+
+def kai_up():
+    try:
+        urllib.request.urlopen(LOCAL_URL + "/api/tags", timeout=3)
+        return True
+    except Exception:
+        return False
+
+
+def available(agent):
+    return kai_up() if agent == "kai" else shutil.which(agent) is not None
+
+
+def _run(cmd, cwd, stdin, timeout, label):
+    with Ticker(label):
+        try:
+            r = subprocess.run(cmd, cwd=str(cwd), input=stdin, capture_output=True, text=True, timeout=timeout)
+        except subprocess.TimeoutExpired:
+            return "", f"timed out after {timeout}s"
+    out = (r.stdout or "").strip()
+    if r.returncode != 0 and not out:
+        return "", (r.stderr or "").strip()[-600:] or f"exit {r.returncode}"
+    return out, ""
+
+
+def run_agent(agent, prompt, cwd, edit=False, label=""):
+    """Returns (text, error). The prompt always travels by stdin or a 0600 file, never on argv."""
+    timeout = BUILD_TIMEOUT if edit else READ_TIMEOUT
+    prompt = prompt.replace("@OWNER@", OWNER)
+    label = label or agent
+    if agent == "gemini":
+        mode = "auto_edit" if edit else "plan"
+        cmd = ["gemini", "--approval-mode", mode, "--skip-trust", "-o", "text", "-p",
+               "Carry out the instructions given above on stdin."]
+        return _run(cmd, cwd, prompt, timeout, label)
+    if agent == "grok":
+        fd, tmp = tempfile.mkstemp(prefix="team_", suffix=".txt")
+        with os.fdopen(fd, "w") as fh:
+            fh.write(prompt)
+        os.chmod(tmp, 0o600)
+        try:
+            cmd = ["grok", "--permission-mode", "auto" if edit else "plan", "--output-format", "plain",
+                   "--prompt-file", tmp]
+            return _run(cmd, cwd, None, timeout, label)
+        finally:
+            os.unlink(tmp)
+    if agent == "claude":
+        cmd = ["claude", "--print", "--output-format", "text", "--model", CLAUDE_MODEL,
+               "--permission-mode", "auto" if edit else "plan"]
+        return _run(cmd, cwd, prompt, timeout, label)
+    if agent == "kai":
+        if edit:
+            return "", "KAI (local model) is not allowed to edit files"
+        if len(prompt) > KAI_MAX_CHARS:
+            return "", f"too large for the local model ({len(prompt)} chars)"
+        body = json.dumps({"model": LOCAL_MODEL, "prompt": prompt, "stream": False,
+                           "options": {"num_ctx": 32768}}).encode()
+        req = urllib.request.Request(LOCAL_URL + "/api/generate", data=body,
+                                     headers={"Content-Type": "application/json"})
+        with Ticker(label):
+            try:
+                with urllib.request.urlopen(req, timeout=timeout) as resp:
+                    return json.load(resp).get("response", "").strip(), ""
+            except Exception as e:
+                return "", f"local model call failed: {e}"
+    return "", f"unknown agent {agent}"
+
+
+def run_with_fallback(agent, prompt, cwd, edit, label, exclude=()):
+    order = [agent] + [a for a in ("grok", "gemini", "claude") if a != agent and a not in exclude]
+    for a in order:
+        if not available(a):
+            say(f"{a} is not available, skipping")
+            continue
+        say(f"→ {a}: {label}")
+        text, err = run_agent(a, prompt, cwd, edit=edit, label=f"{a} {label}")
+        if text:
+            return a, text
+        say(f"✗ {a} failed: {err[:200]}")
+    return agent, ""
+
+
+# ---------- routing ---------------------------------------------------------------------------
+
+ROUTER_PROMPT = """You are the dispatcher for a team of four AI agents on one developer's Mac. Decide who handles
+the task. Reply with ONE JSON object and nothing else:
+{"kind": "draft|research|answer|review|build", "lead": "claude|grok|gemini|kai",
+ "reviewer": "claude|grok|gemini|none", "reason": "<one short sentence>"}
+
+Kinds:
+- draft: produce text from material already in the task (commit message, docs/help text, translation, summary of
+  pasted input). Lead kai (free local model), reviewer none.
+- answer: a quick factual or how-to question. Lead gemini, reviewer none.
+- research: needs reading across the whole repo, long files, or the web. Lead gemini, reviewer grok.
+- review: review code or a diff for bugs. Lead grok, reviewer gemini.
+- build: create or change files, fix a bug, add a feature, run and fix tests. Lead grok, reviewer gemini.
+Rules:
+- kai never leads build, research or review.
+- claude is the scarcest agent: use it as lead ONLY for build or review work that is security-sensitive (auth,
+  billing/Stripe, access policies, secrets, database migrations/schema) or an architecture decision; then the
+  reviewer is grok.
+- lead and reviewer must differ.
+
+Task:
+"""
+
+
+def heuristic_route(task, has_input):
+    t = task.lower()
+    if re.search(r"\b(commit message|summari[sz]e|translate|rewrite|reword|draft|changelog|release notes)\b", t) and has_input:
+        kind, lead, rev = "draft", "kai", "none"
+    elif re.search(r"\b(review|audit|critique)\b", t):
+        kind, lead, rev = "review", "grok", "gemini"
+    elif re.search(r"\b(add|implement|build|create|fix|refactor|rename|write|update|change|remove|migrate|make)\b", t):
+        kind, lead, rev = "build", "grok", "gemini"
+    elif re.search(r"\b(where|how does|find|which files|explain|research|compare|across)\b", t):
+        kind, lead, rev = "research", "gemini", "grok"
+    else:
+        kind, lead, rev = "answer", "gemini", "none"
+    return {"kind": kind, "lead": lead, "reviewer": rev, "reason": "built-in rules (router unavailable)"}
+
+
+def route(task, has_input, cwd):
+    plan = None
+    for a in ("gemini", "grok"):
+        if not available(a):
+            continue
+        say(f"→ {a}: routing")
+        # routed from an empty folder so the router only reads the task, never the repo
+        with tempfile.TemporaryDirectory() as empty:
+            text, _ = run_agent(a, ROUTER_PROMPT + task[:4000] +
+                                ("\n\n(The task comes with piped input attached.)" if has_input else ""),
+                                empty, label=f"{a} routing")
+        m = re.search(r"\{.*\}", text or "", re.S)
+        if m:
+            try:
+                plan = json.loads(m.group(0))
+                plan["router"] = a
+                break
+            except json.JSONDecodeError:
+                pass
+    if not plan:
+        plan = heuristic_route(task, has_input)
+        plan["router"] = "rules"
+    return plan
+
+
+def enforce(plan, task, args, has_input):
+    """Guardrails applied after the router and after any --overrides."""
+    notes = []
+    if plan.get("kind") not in KINDS:
+        plan["kind"] = "answer"
+    if plan.get("lead") not in AGENTS:
+        plan["lead"] = "gemini"
+    if plan.get("reviewer") not in ("claude", "grok", "gemini", "none"):
+        plan["reviewer"] = "none"
+    if args.kind:
+        plan["kind"] = args.kind
+    sensitive = bool(SENSITIVE.search(task))
+    if sensitive and plan["kind"] in ("build", "review") and not args.lead and plan["lead"] != "claude":
+        plan["lead"], plan["reviewer"] = "claude", "grok"
+        notes.append("sensitive area → Claude leads, Grok reviews")
+    if args.lead:
+        plan["lead"] = args.lead
+    if args.reviewer:
+        plan["reviewer"] = args.reviewer
+    if plan["lead"] == "kai" and plan["kind"] != "draft":
+        plan["lead"] = "grok" if plan["kind"] in ("build", "review") else "gemini"
+        notes.append("KAI only drafts text → lead changed")
+    if plan["lead"] == "gemini" and plan["kind"] == "build":
+        plan["lead"] = "grok"
+        notes.append("Gemini cannot run commands headlessly → Grok builds")
+    if plan["lead"] == "kai" and not kai_up():
+        plan["lead"] = "gemini"
+        notes.append("local model unreachable → Gemini drafts")
+    if args.no_review:
+        plan["reviewer"] = "none"
+    if plan["reviewer"] == plan["lead"]:
+        plan["reviewer"] = next(a for a in ("grok", "gemini", "claude") if a != plan["lead"])
+    if plan["kind"] in ("build", "review") and plan["reviewer"] == "none" and not args.no_review:
+        plan["reviewer"] = "gemini" if plan["lead"] != "gemini" else "grok"
+    plan["sensitive"] = sensitive
+    plan["notes"] = notes
+    return plan
+
+
+# ---------- flows -----------------------------------------------------------------------------
+
+def verdict(text):
+    m = re.search(r"VERDICT:\s*(PASS|FIX)", text or "", re.I)
+    return m.group(1).upper() if m else "PASS"
+
+
+def git(cwd, *a):
+    r = subprocess.run(["git", "-C", str(cwd), *a], capture_output=True, text=True)
+    return r.returncode, r.stdout.strip()
+
+
+def flow_text(plan, task, cwd, run, rounds):
+    kind = plan["kind"]
+    doing = {"draft": "Write what the task asks for, using the material in it.",
+             "answer": "Answer the question. Read files in the working folder if that helps.",
+             "research": "Investigate thoroughly (read the relevant files in the working folder; use the web "
+                         "if you can and it helps) and report findings with file:line references.",
+             "review": "Review for real bugs, security problems and broken edge cases. Rank findings "
+                       "HIGH/MED/LOW with file:line and a concrete fix. Do not edit anything."}[kind]
+    lead_prompt = f"{RULES}\n\nYou are the lead on this task. {doing} Read-only: do not change files.\n\n## Task\n{task}\n"
+    lead, answer = run_with_fallback(plan["lead"], lead_prompt, cwd, False, kind)
+    if not answer:
+        return None, "no agent could complete the task"
+    run.save("01-lead-" + lead, answer)
+    review_txt = ""
+    reviewer = plan["reviewer"]
+    for n in range(rounds if reviewer != "none" else 0):
+        rp = (f"{RULES}\n\nYou are the independent checker. Another AI agent ({lead}) produced the answer below. "
+              f"Check it against the task and, where you can, against the files in the working folder. Look for "
+              f"factual errors, missed cases and unsupported claims. Do not rewrite it.\n"
+              f"First line of your reply: `VERDICT: PASS` or `VERDICT: FIX`. Then the specific problems "
+              f"(none needed for PASS beyond one line).\n\n## Task\n{task}\n\n## Answer from {lead}\n{answer}\n")
+        rv, review_txt = run_with_fallback(reviewer, rp, cwd, False, "checking", exclude=(lead,))
+        if not review_txt:
+            say("review skipped (no reviewer answered)")
+            break
+        run.save(f"0{2 * n + 2}-review-{rv}", review_txt)
+        v = verdict(review_txt)
+        say(f"  {rv} says {v}")
+        if v == "PASS":
+            break
+        fp = (f"{lead_prompt}\n## Your earlier answer\n{answer}\n\n## Checker ({rv}) found problems\n{review_txt}\n\n"
+              f"Give the corrected, complete final answer. Where the checker is wrong, keep your answer and say why.")
+        lead, fixed = run_with_fallback(lead, fp, cwd, False, "revising")
+        if fixed:
+            answer = fixed
+            run.save(f"0{2 * n + 3}-revised-{lead}", answer)
+    foot = f"\n\n— lead: {lead}" + (f" · checked by: {reviewer} ({verdict(review_txt)})" if review_txt else "")
+    return answer + foot, ""
+
+
+def flow_build(plan, task, cwd, run, rounds, in_place):
+    rc, root = git(cwd, "rev-parse", "--show-toplevel")
+    if rc != 0 and not in_place:
+        return None, ("this is a build task but the folder is not a git repo, so the work cannot be isolated "
+                      "on a branch. Run it inside a repo, or pass --in-place to edit this folder directly.")
+    if in_place:
+        work, branch, base = Path(cwd), None, None
+        if rc == 0:
+            _, base = git(cwd, "rev-parse", "HEAD")
+    else:
+        root = Path(root)
+        _, base = git(root, "rev-parse", "HEAD")
+        _, dirty = git(root, "status", "--porcelain", "--untracked-files=no")
+        if dirty:
+            say("note: uncommitted changes in this checkout are NOT included (the worktree starts from HEAD)")
+        branch = f"team/{run.stamp}-{run.slug}"
+        work = root.parent / f"{root.name}-team-{run.stamp}"
+        rc, out = git(root, "worktree", "add", "-q", "-b", branch, str(work), base)
+        if rc != 0:
+            return None, f"could not create worktree: {out}"
+        # keep the same position inside the repo (monorepo subfolder)
+        sub = Path(cwd).resolve().relative_to(root.resolve())
+        say(f"worktree {work} on branch {branch}")
+        work_cwd = work / sub if (work / sub).is_dir() else work
+    work_cwd = work_cwd if not in_place else work
+
+    bp = (f"{RULES}\n\nYou are the builder. Make the change described in the task, in this working folder only. "
+          f"Run the project's own tests/lint for what you touched if they exist and fix what you break. "
+          + ("Commit your work on the current branch with plain commit messages. " if branch else "Do not commit. ")
+          + "Finish with a short report: what you changed (files), how you verified it and the result, anything "
+            "not verified, and a \"Needs @OWNER@\" list if any step is outside your rules.\n\n"
+          f"## Task\n{task}\n")
+    lead, report = run_with_fallback(plan["lead"], bp, work_cwd, True, "building", exclude=("gemini",))
+    if not report:
+        return None, f"no agent could complete the build (worktree left at {work} for inspection)"
+    run.save("01-build-" + lead, report)
+
+    def diff():
+        if base is None:
+            return ""
+        _, d = git(work, "diff", base)
+        _, untracked = git(work, "ls-files", "--others", "--exclude-standard")
+        if untracked:
+            d += "\n\n# New untracked files (not committed):\n" + untracked
+        return d
+
+    reviewer, review_txt = plan["reviewer"], ""
+    for n in range(rounds if reviewer != "none" else 0):
+        d = diff()
+        if not d.strip():
+            say("no changes were made, nothing to review")
+            break
+        shown = d[:DIFF_MAX_CHARS] + ("\n… (diff truncated)" if len(d) > DIFF_MAX_CHARS else "")
+        rp = (f"{RULES}\n\nYou are the independent reviewer of another AI agent's ({lead}) change. You are started "
+              f"in the folder that holds the change, so read surrounding code as needed. Do not edit anything. "
+              f"Judge: does it do what the task asks, are there bugs, security problems, broken edge cases, "
+              f"missing tests? Ignore style.\nFirst line: `VERDICT: PASS` or `VERDICT: FIX` (FIX only for real "
+              f"defects). Then findings ranked HIGH/MED/LOW with file:line and a concrete fix.\n\n"
+              f"## Task\n{task}\n\n## Builder's report\n{report}\n\n## Diff\n```diff\n{shown}\n```\n")
+        rv, review_txt = run_with_fallback(reviewer, rp, work_cwd, False, "reviewing the diff", exclude=(lead,))
+        if not review_txt:
+            say("review skipped (no reviewer answered)")
+            break
+        run.save(f"0{2 * n + 2}-review-{rv}", review_txt)
+        v = verdict(review_txt)
+        say(f"  {rv} says {v}")
+        if v == "PASS":
+            break
+        fp = (f"{bp}\n## Your work so far is already in this folder. Your earlier report\n{report}\n\n"
+              f"## Reviewer ({rv}) found problems\n{review_txt}\n\nFix the real ones (say why for any you reject), "
+              f"re-run your checks, " + ("commit, " if branch else "") + "and give an updated report.")
+        lead, fixed = run_with_fallback(lead, fp, work_cwd, True, "fixing review findings", exclude=("gemini",))
+        if fixed:
+            report = fixed
+            run.save(f"0{2 * n + 3}-fix-{lead}", report)
+
+    out = [report, "", "— built by: " + lead + (f" · reviewed by: {reviewer} ({verdict(review_txt)})" if review_txt else "")]
+    if review_txt and verdict(review_txt) == "FIX":
+        out += ["", "## Last review (findings may still be open)", review_txt]
+    if base is not None:
+        _, stat = git(work, "diff", "--stat", base)
+        _, left = git(work, "status", "--porcelain")
+        out += ["", "## Changes", stat or "(none)"]
+        if left:
+            out += ["", "Uncommitted in the worktree:", left]
+    if branch:
+        out += ["", "## Where", f"branch   {branch}", f"worktree {work}",
+                f"look     git -C {work} diff {base[:10]}",
+                f"keep     git -C {root} merge {branch}",
+                f"discard  git -C {root} worktree remove --force {work} && git -C {root} branch -D {branch}"]
+    return "\n".join(out), ""
+
+
+# ---------- main ------------------------------------------------------------------------------
+
+class Run:
+    def __init__(self, task):
+        self.stamp = time.strftime("%m%d-%H%M%S")
+        self.slug = re.sub(r"[^a-z0-9]+", "-", task.lower())[:32].strip("-") or "task"
+        self.dir = HOME / "runs" / f"{time.strftime('%Y')}{self.stamp}-{self.slug}"
+        self.dir.mkdir(parents=True, exist_ok=True)
+
+    def save(self, name, text):
+        (self.dir / f"{name}.md").write_text(text + "\n")
+
+
+def read_piped():
+    """Piped input, if any. A file or a pipe that starts delivering within 3 s is read to the end;
+    a terminal, /dev/null or a pipe nobody writes to (how other agents often launch commands) is ignored
+    instead of blocking forever."""
+    import select, stat
+    try:
+        if sys.stdin is None or sys.stdin.isatty():
+            return ""
+        mode = os.fstat(sys.stdin.fileno()).st_mode
+        if stat.S_ISREG(mode):
+            return sys.stdin.read()
+        if stat.S_ISFIFO(mode) or stat.S_ISSOCK(mode):
+            ready, _, _ = select.select([sys.stdin], [], [], 3)
+            return sys.stdin.read() if ready else ""
+    except (OSError, ValueError):
+        pass
+    return ""
+
+
+def main():
+    global QUIET
+    import argparse
+    ap = argparse.ArgumentParser(add_help=False)
+    ap.add_argument("task", nargs="*")
+    ap.add_argument("-h", "--help", action="store_true")
+    ap.add_argument("-n", "--plan", action="store_true")
+    ap.add_argument("-C", dest="dir", default=".")
+    ap.add_argument("--kind", choices=KINDS)
+    ap.add_argument("--lead", choices=AGENTS)
+    ap.add_argument("--reviewer", choices=("claude", "grok", "gemini", "none"))
+    ap.add_argument("--no-review", action="store_true")
+    ap.add_argument("--rounds", type=int, default=1)
+    ap.add_argument("--in-place", action="store_true")
+    ap.add_argument("-q", "--quiet", action="store_true")
+    args = ap.parse_args()
+    if args.help or not args.task:
+        print(__doc__.replace("@OWNER@", OWNER))
+        return 0
+    QUIET = args.quiet
+    cwd = Path(args.dir).resolve()
+    if not cwd.is_dir():
+        print(f"team: no such folder: {args.dir}", file=sys.stderr)
+        return 2
+    task = " ".join(args.task).strip()
+    piped = read_piped()
+    full_task = task + (f"\n\n## Attached input\n{piped}" if piped.strip() else "")
+    rounds = max(0, min(3, args.rounds))
+
+    run = Run(task)
+    run.save("task", full_task)
+    if args.kind and args.lead:
+        plan = {"kind": args.kind, "lead": args.lead, "reviewer": args.reviewer or "none",
+                "reason": "set on the command line", "router": "you"}
+    else:
+        plan = route(task, bool(piped.strip()), cwd)
+    plan = enforce(plan, task, args, bool(piped.strip()))
+    (run.dir / "route.json").write_text(json.dumps(plan, indent=2) + "\n")
+    line = f"{plan['kind']}: lead {plan['lead']}, reviewer {plan['reviewer']}  ({plan.get('reason', '')}; routed by {plan['router']})"
+    say("plan  " + line)
+    for n in plan["notes"]:
+        say("      " + n)
+    if args.plan:
+        print(line)
+        for n in plan["notes"]:
+            print("  " + n)
+        return 0
+
+    if plan["kind"] == "build":
+        result, err = flow_build(plan, full_task, cwd, run, rounds, args.in_place)
+    else:
+        result, err = flow_text(plan, full_task, cwd, run, rounds)
+    if err:
+        print(f"team: {err}", file=sys.stderr)
+        return 1
+    run.save("final", result)
+    say(f"done · log {run.dir}")
+    print(result)
+    return 0
+
+
+if __name__ == "__main__":
+    try:
+        sys.exit(main())
+    except KeyboardInterrupt:
+        print("\nteam: interrupted", file=sys.stderr)
+        sys.exit(130)

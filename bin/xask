@@ -1,0 +1,19 @@
+#!/bin/zsh
+# xask "question" [< file]  — one-shot, read-only Grok answer on stdout (no Claude quota).
+#   Use for a second opinion or an independent review from a different model family:
+#     git diff main... | xask "review this diff for bugs; rank findings HIGH/MED/LOW with file:line"
+#     xask "is the retry logic in src/sync safe under concurrent writers?"   (run from the repo root)
+#   XASK_MODEL=<id> picks a model. Read-only: runs in Grok's plan mode, so it cannot edit files.
+if [[ $# -eq 0 || "$1" == "-h" || "$1" == "--help" ]]; then sed -n '2,6p' "$0" | sed 's/^# \{0,1\}//'; exit 0; fi
+args=(--permission-mode plan --output-format plain)
+[[ -n "$XASK_MODEL" ]] && args+=(-m "$XASK_MODEL")
+prompt="$*"
+if [[ ! -t 0 ]]; then
+  # piped input can exceed the argv limit, so hand the whole prompt over as a file
+  tmp="$(mktemp -t xask)" || exit 1
+  trap 'rm -f "$tmp"' EXIT
+  { print -r -- "$prompt"; print; cat; } > "$tmp"
+  grok "${args[@]}" --prompt-file "$tmp"
+else
+  grok "${args[@]}" -p "$prompt"
+fi

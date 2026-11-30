@@ -1,0 +1,10 @@
+#!/bin/zsh
+# gask "question" [< file]  — one-shot, read-only Gemini answer on stdout (no Claude quota).
+#   Use for bulky reads where only the conclusion matters and you do not want it in your main agent's context:
+#     gask "which tests failed and why" < build.log
+#     gask "where is the entitlement check enforced in this repo?"     (run from the repo root)
+#   GASK_MODEL=<id> picks a model. Read-only: runs in Gemini's plan mode, so it cannot edit files.
+if [[ $# -eq 0 || "$1" == "-h" || "$1" == "--help" ]]; then sed -n '2,6p' "$0" | sed 's/^# \{0,1\}//'; exit 0; fi
+args=(--approval-mode plan --skip-trust -o text)
+[[ -n "$GASK_MODEL" ]] && args+=(-m "$GASK_MODEL")
+exec gemini "${args[@]}" -p "$*"

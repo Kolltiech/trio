@@ -7,6 +7,7 @@ import fnmatch
 import hashlib
 import json
 import os
+import queue
 import re
 import shutil
 import signal
@@ -14,6 +15,7 @@ import stat
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 import urllib.request
 from pathlib import Path
@@ -23,6 +25,7 @@ DEFAULT_LOCAL_MODEL = "qwen2.5-coder"
 CLOUD_CLIS = ("claude", "grok", "gemini", "codex")
 TEACHER_ORDER = ("grok", "gemini", "codex", "claude")
 OUTPUT_CAP = 100_000
+STDIN_PROMPT = "Carry out the instructions given above on stdin."   # the one fixed -p text for Gemini
 
 # Keys the config file may set. Only names with these prefixes are ever exported, so a config file
 # cannot override PATH, HOME, LD_PRELOAD and the like.
@@ -35,29 +38,69 @@ CONFIG_KEYS = (
     ("TEAM_LOCAL_URL", "Ollama-compatible endpoint of your local model"),
     ("TEAM_LOCAL_MODEL", "local model name"),
     ("TEAM_CLAUDE_MODEL", "model alias for Claude steps"),
-    ("TRIO_REPOS", "folders searched by `trio <name>` (colon separated)"),
+    ("TRIO_REPOS", "folders searched by `trio <name>` (colon separated; semicolon on Windows)"),
     ("TRIO_TEACHERS", "CLIs that grade the local model in `trio train` (comma separated)"),
     ("TRIO_TRAIN", "1 = you agreed that sessions may train the local model (sends short excerpts of tracked files to your teacher CLIs); written by `trio setup --train`"),
     ("TRIO_TRAIN_EVERY_HOURS", "minimum hours between automatic training runs per repo"),
     ("TRIO_LOCAL_CMD", "command for the fourth pane (default: lask -i if a local model answers, else a shell)"),
     ("TRIO_STATUS", "1 = show context % and tokens in each agent's status row (set up by `trio setup`)"),
     ("TRIO_LESSONS_MAX_BYTES", "most lesson text injected into a local-model prompt"),
-    ("TRIO_MCP_ROOTS", "extra folders (colon separated) the MCP tools may run in, besides where trio-mcp starts"),
+    ("TRIO_MCP_ROOTS", "extra folders (colon separated; semicolon on Windows) the MCP tools may run in, besides where trio-mcp starts"),
     ("TRIO_STDIN_WAIT", "seconds gask/xask/cask wait for the first byte of piped input before going on without it (unset = wait for the end)"),
     ("TRIO_NAME_AGENTS", "0 = do not start Claude Code with the project name (claude -n <folder>)"),
     ("TRIO_MCP_TIMEOUT", "seconds a trio-mcp tool call may run before it is stopped"),
 )
 
 
+# ---------- platform helpers (native Windows has no tmux, no process groups and no #! lines) ----------
+
+def is_windows():
+    """True on native Windows. One function so tests can switch it."""
+    return os.name == "nt"
+
+
+def home_dir():
+    """The user's home folder. Windows uses %USERPROFILE% (the HOME variable is not what Windows tools use)."""
+    if is_windows():
+        return Path(os.environ.get("USERPROFILE") or os.path.expanduser("~"))
+    return Path.home()
+
+
+def read_text(path):
+    """Text of a file written by any editor: UTF-8 with or without a BOM, LF or CRLF. Raises OSError."""
+    with open(str(path), "rb") as fh:
+        return fh.read().decode("utf-8-sig", "replace")
+
+
+def write_text(path, text, mode=None):
+    """Write UTF-8 text with LF line ends on every platform. `mode` is best effort (ignored where unsupported)."""
+    with open(str(path), "w", encoding="utf-8", newline="\n") as fh:
+        fh.write(text)
+    if mode is not None:
+        best_effort_chmod(path, mode)
+
+
+def best_effort_chmod(path, mode):
+    try:
+        os.chmod(str(path), mode)
+    except (OSError, NotImplementedError):
+        pass
+
+
+def pathsep_split(value):
+    """Split a list of folders: ':' on POSIX, ';' on Windows (a drive letter contains a colon)."""
+    return [p.strip() for p in str(value or "").split(os.pathsep) if p.strip()]
+
+
 # ---------- config (plain KEY=value data, never executed) ----------------------------------------
 
 def config_home():
-    base = os.environ.get("XDG_CONFIG_HOME") or str(Path.home() / ".config")
+    base = os.environ.get("XDG_CONFIG_HOME") or str(home_dir() / ".config")
     return Path(base) / "trio"
 
 
 def data_home():
-    base = os.environ.get("XDG_DATA_HOME") or str(Path.home() / ".local" / "share")
+    base = os.environ.get("XDG_DATA_HOME") or str(home_dir() / ".local" / "share")
     return Path(base) / "trio"
 
 
@@ -67,7 +110,7 @@ def config_file():
 
 def parse_config(text):
     out = {}
-    for line in text.splitlines():
+    for line in text.lstrip("\ufeff").splitlines():
         line = line.strip()
         if not line or line.startswith("#") or "=" not in line:
             continue
@@ -82,7 +125,7 @@ def parse_config(text):
 
 def load_config():
     try:
-        return parse_config(config_file().read_text())
+        return parse_config(read_text(config_file()))
     except OSError:
         return {}
 
@@ -162,7 +205,7 @@ def live_finish(agent, log, text="", error=""):
         return
     exe = shutil.which("trio-live") or str(Path(__file__).resolve().parent / "trio-live")
     try:
-        with open(log, "a") as f:
+        with open(log, "a", encoding="utf-8") as f:
             f.write((text or error or "").rstrip() + "\n")
         subprocess.run([exe, "end", agent, str(os.getpid()), "0" if text else "1"], capture_output=True,
                        text=True, timeout=15)
@@ -209,10 +252,21 @@ def live_end(agent, rc):
 
 
 def isatty(fd):
+    """True for a real terminal. On Windows os.isatty() also says yes for NUL, so ask the console API."""
     try:
-        return os.isatty(fd)
+        if not os.isatty(fd):
+            return False
     except (OSError, ValueError):
         return False
+    if is_windows():
+        try:
+            import ctypes
+            import msvcrt
+            handle = msvcrt.get_osfhandle(fd)
+            return bool(ctypes.windll.kernel32.GetConsoleMode(ctypes.c_void_p(handle), ctypes.byref(ctypes.c_uint32())))
+        except Exception:
+            return True
+    return True
 
 
 class UserError(Exception):
@@ -222,6 +276,12 @@ class UserError(Exception):
 def run_main(main, prog, argv):
     """Run main(argv) and exit with its code. Whatever goes wrong ends as one plain line on stderr and a
     non-zero exit code, never a traceback."""
+    if is_windows():       # the default code page (cp1252) cannot print what the agents answer
+        for stream in (sys.stdout, sys.stderr, sys.stdin):
+            try:
+                stream.reconfigure(encoding="utf-8", errors="replace")
+            except (AttributeError, ValueError, OSError):
+                pass
     try:
         rc = main(argv)
     except KeyboardInterrupt:
@@ -239,27 +299,50 @@ def run_main(main, prog, argv):
     except UserError as e:
         sys.stderr.write("%s: %s\n" % (prog, e))
         rc = 1
-    except (OSError, RuntimeError, EOFError) as e:
+    except (OSError, RuntimeError, EOFError, UnicodeError) as e:
         sys.stderr.write("%s: %s\n" % (prog, e))
         rc = 1
     sys.exit(rc)
 
 
-def read_stdin_all(prog):
+def _start_reader(fd):
+    """A thread that reads fd to the end and queues the chunks (b"" marks the end). Used where select() does
+    not work on pipes (Windows)."""
+    q = queue.Queue()
+
+    def run():
+        while True:
+            try:
+                chunk = os.read(fd, 65536)
+            except OSError:
+                chunk = b""
+            q.put(chunk)
+            if not chunk:
+                return
+    threading.Thread(target=run, daemon=True).start()
+    return q
+
+
+def read_stdin_all(prog, threaded=None):
     """Piped input for the ask scripts. Not a terminal: read to the end, however long the producer takes, so
     no data is dropped. Nothing after 5 s: say so once on stderr and keep waiting. TRIO_STDIN_WAIT=<seconds>
-    gives up waiting for the FIRST byte after that long (and says so); once data has started it is read to the end."""
-    import select
+    gives up waiting for the FIRST byte after that long (and says so); once data has started it is read to the end.
+    threaded=True uses a reader thread (the default on Windows, where select() cannot watch a pipe)."""
     if sys.stdin is None or isatty(0):
         return ""
     try:
         fd = sys.stdin.fileno()
     except (OSError, ValueError, AttributeError):
         return ""
+    if threaded is None:
+        threaded = is_windows()
     try:
         limit = float(os.environ.get("TRIO_STDIN_WAIT", "") or 0)
     except ValueError:
         limit = 0
+    q = _start_reader(fd) if threaded else None
+    if not threaded:
+        import select
     chunks, got, noticed, start = [], False, False, time.time()
     while True:
         timeout = None
@@ -271,10 +354,18 @@ def read_stdin_all(prog):
             if limit > 0:
                 waits.append(limit - elapsed)
             timeout = max(0.0, min(waits)) if waits else None
-        try:
-            ready = select.select([fd], [], [], timeout)[0] if (timeout is not None) else [fd]
-        except (OSError, ValueError):
-            ready = [fd]          # no select on this kind of handle (Windows): just read
+        chunk = None
+        if threaded:
+            try:
+                chunk = q.get(timeout=timeout)
+            except queue.Empty:
+                chunk = None
+            ready = chunk is not None
+        else:
+            try:
+                ready = bool(select.select([fd], [], [], timeout)[0]) if (timeout is not None) else True
+            except (OSError, ValueError):
+                ready = True          # no select on this kind of handle: just read
         if not ready:
             elapsed = time.time() - start
             if limit > 0 and elapsed >= limit:
@@ -282,12 +373,13 @@ def read_stdin_all(prog):
                 return ""
             if not noticed and elapsed >= 5:
                 noticed = True
-                sys.stderr.write("%s: waiting for piped input; press Ctrl-C to stop, or run with </dev/null to skip it\n" % prog)
+                sys.stderr.write("%s: waiting for piped input; press Ctrl-C to stop, or run with %s to skip it\n" % (prog, "< NUL" if is_windows() else "</dev/null"))
             continue
-        try:
-            chunk = os.read(fd, 65536)
-        except OSError:
-            break
+        if not threaded:
+            try:
+                chunk = os.read(fd, 65536)
+            except OSError:
+                break
         if not chunk:
             break
         got = True
@@ -304,14 +396,14 @@ def run_tee(cmd, stdin_data=None, stdout_files=None, stderr_files=None):
     """Run cmd; copy its stdout to every binary file in stdout_files (None = discard) and its stderr to every
     file in stderr_files, as the output arrives. stdin_data (bytes) is fed to it; None leaves stdin alone.
     Returns its exit code, or 127 when the command is not installed."""
-    import threading
     exe = shutil.which(cmd[0])
     if not exe:
         sys.stderr.write("%s: command not found\n" % cmd[0])
         return 127
-    p = subprocess.Popen([exe] + list(cmd[1:]), stdin=None if stdin_data is None else subprocess.PIPE,
+    argv = launch_argv([exe] + list(cmd[1:]))
+    p = subprocess.Popen(argv, stdin=None if stdin_data is None else subprocess.PIPE,
                          stdout=subprocess.DEVNULL if stdout_files is None else subprocess.PIPE,
-                         stderr=subprocess.PIPE)
+                         stderr=subprocess.PIPE, **_new_group_kwargs())
 
     def pump(stream, files):
         while True:
@@ -341,7 +433,10 @@ def run_tee(cmd, stdin_data=None, stdout_files=None, stderr_files=None):
     try:
         rc = p.wait()
     except KeyboardInterrupt:
-        p.terminate()
+        if is_windows():
+            kill_tree(p)
+        else:
+            p.terminate()
         rc = p.wait()
     for t in threads:
         t.join(2)
@@ -401,7 +496,7 @@ def project_root(cwd=None):
     cwd = Path(cwd or getcwd()).resolve()
     try:
         r = subprocess.run(["git", "-C", str(cwd), "rev-parse", "--show-toplevel"],
-                           capture_output=True, text=True, timeout=10, stdin=subprocess.DEVNULL)
+                           capture_output=True, encoding="utf-8", errors="replace", timeout=10, stdin=subprocess.DEVNULL)
         if r.returncode == 0 and r.stdout.strip():
             return Path(r.stdout.strip()).resolve()
     except (OSError, subprocess.SubprocessError):
@@ -412,7 +507,7 @@ def project_root(cwd=None):
 def is_git_repo(cwd):
     try:
         r = subprocess.run(["git", "-C", str(cwd), "rev-parse", "--is-inside-work-tree"],
-                           capture_output=True, text=True, timeout=10, stdin=subprocess.DEVNULL)
+                           capture_output=True, encoding="utf-8", errors="replace", timeout=10, stdin=subprocess.DEVNULL)
         return r.returncode == 0
     except (OSError, subprocess.SubprocessError):
         return False
@@ -438,7 +533,7 @@ LESSON_RE = re.compile(r"^\s*-\s*(?:\[(\d{4}-\d{2}-\d{2})\]\s*)?(.+?)\s*$")
 def _read_lesson_file(path):
     out = []
     try:
-        lines = Path(path).read_text().splitlines()
+        lines = read_text(path).splitlines()
     except OSError:
         return out
     for i, line in enumerate(lines):
@@ -487,7 +582,7 @@ def append_lessons(root, lessons, date=None):
     path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
     date = date or time.strftime("%Y-%m-%d")
     new = not path.exists()
-    with open(os.open(str(path), os.O_WRONLY | os.O_CREAT | os.O_APPEND, 0o600), "a") as fh:
+    with open(os.open(str(path), os.O_WRONLY | os.O_CREAT | os.O_APPEND, 0o600), "a", encoding="utf-8", newline="\n") as fh:
         if new:
             fh.write(f"# trio lessons for {Path(root).name}\n\n")
         for text in lessons:
@@ -719,7 +814,7 @@ def shareable_files(root):
     """Tracked or untracked-but-not-ignored text files, minus secret-looking and binary ones."""
     def ls(*a):
         r = subprocess.run(["git", "-C", str(root), "ls-files", "-z", *a], capture_output=True,
-                           text=True, timeout=30, stdin=subprocess.DEVNULL)
+                           encoding="utf-8", errors="replace", timeout=30, stdin=subprocess.DEVNULL)
         return [x for x in r.stdout.split("\0") if x] if r.returncode == 0 else []
     ignored = set(ls("-c", "-i", "--exclude-standard"))
     out = []
@@ -741,7 +836,71 @@ def shareable_files(root):
 
 # ---------- running the cloud CLIs ----------------------------------------------------------------
 
+# A .cmd or .bat file is run by cmd.exe, which parses the command line a second time and Python does not
+# escape for it. So user-controlled text must never be an argument of such a child: it travels by stdin or a
+# temp file, and the few arguments that remain are checked against this list (ASCII only: cmd's code-page
+# conversion can turn a fullwidth '&' into a real one). We refuse instead of escaping.
+BATCH_SAFE_ARG = re.compile(r"[A-Za-z0-9._:/\\ ~-]*\Z")
+BATCH_EXTS = (".cmd", ".bat")
+
+
+def is_batch(path):
+    return is_windows() and str(path).lower().endswith(BATCH_EXTS)
+
+
+def check_batch_args(exe, args):
+    """Refuse (UserError) any argument of a .cmd/.bat child that is not plain. The executable path itself is
+    the installer's, not the user's."""
+    for a in args:
+        if not isinstance(a, str) or not BATCH_SAFE_ARG.match(a):
+            raise UserError("not starting %s with %s: on Windows a .cmd program may only be given letters, digits "
+                            "and . _ : / \\ - ~ and spaces in a model name or path"
+                            % (os.path.basename(str(exe)), repr(a)[:60]))
+
+
+def launch_argv(cmd):
+    """The argv to start. On Windows the program is resolved to its full path (CreateProcess does not look at
+    PATHEXT, so a bare 'gemini' would not find gemini.cmd) and, for a .cmd/.bat file, every argument is checked."""
+    cmd = [str(c) for c in cmd]
+    if not is_windows():
+        return cmd
+    exe = shutil.which(cmd[0]) or cmd[0]
+    if is_batch(exe):
+        check_batch_args(exe, cmd[1:])
+    return [exe] + cmd[1:]
+
+
+def _new_group_kwargs():
+    if is_windows():
+        return {"creationflags": getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0)}
+    return {"start_new_session": True}
+
+
+def _taskkill():
+    root = os.environ.get("SystemRoot") or os.environ.get("windir") or r"C:\Windows"
+    return os.path.join(root, "System32", "taskkill.exe")
+
+
+def kill_tree(p):
+    """Stop our own child and everything it started. Windows: taskkill /T /F on that one PID, and only while
+    the child is still running (a finished child's PID may already belong to another program)."""
+    if p.poll() is not None:
+        return
+    try:
+        subprocess.run([_taskkill(), "/T", "/F", "/PID", str(p.pid)], stdin=subprocess.DEVNULL,
+                       stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=30)
+    except (OSError, subprocess.SubprocessError):
+        pass
+    try:
+        p.kill()
+    except OSError:
+        pass
+
+
 def _kill_group(p):
+    if is_windows():
+        kill_tree(p)
+        return
     try:
         os.killpg(p.pid, signal.SIGKILL)   # p.pid leads its own session/group: only our own children
     except (ProcessLookupError, PermissionError, OSError):
@@ -749,17 +908,29 @@ def _kill_group(p):
 
 
 def run_command(cmd, stdin_text, cwd, timeout, extra_env=None):
-    """Run cmd in its own process group; kill that group on timeout. Returns (stdout, stderr, rc|None)."""
+    """Run cmd in its own process group; kill that group on timeout. Returns (stdout, stderr, rc|None).
+    On Windows: its own console process group, the whole tree is stopped with taskkill on timeout, text is
+    UTF-8 and travels as bytes (no newline translation)."""
     e = dict(os.environ)
     e.update(extra_env or {})
+    win = is_windows()
+    cmd = launch_argv(cmd)               # raises UserError for an unsafe .cmd argument
     try:
+        kw = {} if win else {"text": True}
         p = subprocess.Popen(cmd, stdin=subprocess.PIPE if stdin_text is not None else subprocess.DEVNULL,
-                             stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, cwd=cwd,
-                             start_new_session=True, env=e)
+                             stdout=subprocess.PIPE, stderr=subprocess.PIPE, cwd=cwd, env=e,
+                             **_new_group_kwargs(), **kw)
     except OSError as ex:
         return "", f"could not start {cmd[0]}: {ex}", 127
+    data = stdin_text.encode("utf-8", "replace") if (win and stdin_text is not None) else stdin_text
+
+    def done(out, err):
+        if win:
+            out = out.decode("utf-8", "replace").replace("\r\n", "\n") if isinstance(out, bytes) else out
+            err = err.decode("utf-8", "replace").replace("\r\n", "\n") if isinstance(err, bytes) else err
+        return out or "", err or ""
     try:
-        out, err = p.communicate(stdin_text, timeout=timeout)
+        out, err = p.communicate(data, timeout=timeout)
     except subprocess.TimeoutExpired:
         _kill_group(p)
         try:
@@ -769,8 +940,14 @@ def run_command(cmd, stdin_text, cwd, timeout, extra_env=None):
         return "", f"timed out after {timeout:g}s", None
     except BrokenPipeError:
         out, err = "", "child closed its input early"
-    _kill_group(p)   # sweep any stragglers that outlived the CLI
-    return out or "", err or "", p.returncode
+    except KeyboardInterrupt:
+        if win:
+            kill_tree(p)
+        raise
+    if not win:
+        _kill_group(p)   # sweep any stragglers that outlived the CLI (not on Windows: the PID may be reused)
+    out, err = done(out, err)
+    return out, err, p.returncode
 
 
 def oneshot(agent, prompt, cwd=None, timeout=600, live_title=None):
@@ -783,6 +960,13 @@ def oneshot(agent, prompt, cwd=None, timeout=600, live_title=None):
 
 
 def _oneshot(agent, prompt, cwd, timeout):
+    try:
+        return _oneshot_inner(agent, prompt, cwd, timeout)
+    except UserError as e:             # an argument a Windows .cmd program may not be given (see check_batch_args)
+        return "", str(e)
+
+
+def _oneshot_inner(agent, prompt, cwd, timeout):
     if agent not in CLOUD_CLIS:
         return "", f"unknown agent {agent}"
     if shutil.which(agent) is None:
@@ -791,27 +975,26 @@ def _oneshot(agent, prompt, cwd, timeout):
     tmp = None
     try:
         if agent == "gemini":
-            cmd = ["gemini", "--approval-mode", "plan", "--skip-trust", "-o", "text", "-p",
-                   "Carry out the instructions given above on stdin."]
+            cmd = ["gemini", "--approval-mode", "plan", "--skip-trust", "-o", "text", "-p", STDIN_PROMPT]
             out, err, rc = run_command(cmd, prompt, cwd, timeout)
         elif agent == "grok":
             fd, tmp = tempfile.mkstemp(prefix="trio_", suffix=".txt")
-            with os.fdopen(fd, "w") as fh:
+            with os.fdopen(fd, "w", encoding="utf-8", newline="\n") as fh:
                 fh.write(prompt)
-            os.chmod(tmp, 0o600)
+            best_effort_chmod(tmp, 0o600)
             cmd = ["grok", "--permission-mode", "plan", "--output-format", "plain", "--prompt-file", tmp]
             out, err, rc = run_command(cmd, None, cwd, timeout)
         elif agent == "codex":
             fd, tmp = tempfile.mkstemp(prefix="trio_codex_", suffix=".txt")
             os.close(fd)
-            os.chmod(tmp, 0o600)
+            best_effort_chmod(tmp, 0o600)
             cmd = ["codex", "exec", "-s", "read-only", "--skip-git-repo-check", "--ephemeral", "-o", tmp]
             if env("TEAM_CODEX_MODEL"):
                 cmd += ["-m", env("TEAM_CODEX_MODEL")]
             cmd.append("-")                       # prompt on stdin; the answer is read from the -o file
             out, err, rc = run_command(cmd, prompt, cwd, timeout)
             try:
-                out = Path(tmp).read_text()       # stdout also carries a token footer: not the answer
+                out = read_text(tmp)              # stdout also carries a token footer: not the answer
             except OSError:
                 out = ""
         else:
@@ -839,18 +1022,33 @@ def cap_output(text, cap=None):
     return text[:cap] + f"\n\n[output truncated: {len(text) - cap} more characters]"
 
 
-def read_piped():
+def read_piped(notice=None):
     """Piped input, if any. A file or a pipe that starts delivering within 3 s is read to the end;
-    a terminal, /dev/null or a pipe nobody writes to is ignored instead of blocking forever."""
-    import select
+    a terminal, /dev/null or a pipe nobody writes to is ignored instead of blocking forever.
+    `notice` (a program name) says so on stderr when a pipe delivered nothing in time."""
     try:
-        if sys.stdin is None or sys.stdin.isatty():
+        if sys.stdin is None or isatty(0):
             return ""
         mode = os.fstat(sys.stdin.fileno()).st_mode
         if stat.S_ISREG(mode):
             return sys.stdin.read()
         if stat.S_ISFIFO(mode) or stat.S_ISSOCK(mode):
+            if is_windows():                   # select() cannot watch a pipe here: a reader thread does
+                q = _start_reader(sys.stdin.fileno())
+                try:
+                    first = q.get(timeout=3)
+                except queue.Empty:
+                    if notice:
+                        sys.stderr.write("%s: no piped input arrived within 3 s, going on without it\n" % notice)
+                    return ""
+                chunks = [first]
+                while chunks[-1]:
+                    chunks.append(q.get())
+                return b"".join(chunks).decode("utf-8", "replace")
+            import select
             ready, _, _ = select.select([sys.stdin], [], [], 3)
+            if not ready and notice:
+                sys.stderr.write("%s: no piped input arrived within 3 s, going on without it\n" % notice)
             return sys.stdin.read() if ready else ""
     except (OSError, ValueError):
         pass
@@ -862,14 +1060,15 @@ def read_piped():
 INSTALL_HINTS = {
     "claude": "npm install -g @anthropic-ai/claude-code",
     "gemini": "npm install -g @google/gemini-cli",
-    "codex": "brew install --cask codex  (or: npm i -g @openai/codex), then log in",
+    "codex": "npm i -g @openai/codex  (or: brew install --cask codex), then log in",
     "grok": "install xAI's Grok Build CLI (see x.ai), then log in",
     "ollama": "install from https://ollama.com, then `ollama pull <model>`",
     "tmux": "brew install tmux  (or: apt install tmux)",
+    "wt": "install Windows Terminal from the Microsoft Store (or run trio inside WSL2 with tmux)",
     "git": "install from https://git-scm.com",
 }
 
 
 def detect():
-    tools = {n: shutil.which(n) for n in ("claude", "grok", "gemini", "codex", "ollama", "tmux", "git")}
+    tools = {n: shutil.which(n) for n in ("claude", "grok", "gemini", "codex", "ollama", "tmux", "wt", "git")}
     return {"tools": tools, "models": local_models()}

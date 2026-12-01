@@ -44,6 +44,12 @@ def env_int(name, default):
 
 
 def main():
+    if os.name == "nt":              # the payload and the row are UTF-8, not the console code page
+        for stream, enc in ((sys.stdin, "utf-8"), (sys.stdout, "utf-8")):
+            try:
+                stream.reconfigure(encoding=enc, errors="replace")
+            except (AttributeError, ValueError, OSError):
+                pass
     try:
         data = json.load(sys.stdin)
     except Exception:
@@ -93,7 +99,7 @@ def main():
 
     cwd = get("workspace", "current_dir") or get("cwd")
     if cwd:
-        parts.append(os.path.basename(str(cwd).rstrip("/")) or str(cwd))
+        parts.append(os.path.basename(str(cwd).rstrip("/\\")) or str(cwd))
 
     cost = num(get("cost", "total_cost_usd"))
     if cost is not None:

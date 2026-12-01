@@ -10,6 +10,7 @@ import os
 import re
 import shlex
 import shutil
+import subprocess
 import time
 from pathlib import Path
 
@@ -26,18 +27,34 @@ GEMINI_ITEMS = ["workspace", "git-branch", "model-name", "context-used", "token-
 CLIS = ("claude", "grok", "codex", "gemini")
 
 
+ENV_KEYS = {"claude": "TRIO_CLAUDE_SETTINGS", "grok": "TRIO_GROK_CONFIG", "codex": "TRIO_CODEX_CONFIG",
+            "gemini": "TRIO_GEMINI_SETTINGS"}
+# On native Windows the status row command of Claude Code and Grok would be run by a shell we cannot check
+# (and by a program that is not a script it can start), and Grok's config location there is not documented:
+# those two are reported as not supported there rather than written to a guessed place. Codex and Gemini keep a
+# plain list of items in their own config file (same place on Windows), no command involved. A config path
+# given in the environment (the TRIO_*_SETTINGS variables above) is always honoured.
+WINDOWS_UNSUPPORTED = ("claude", "grok")
+
+
+def windows_unsupported(cli):
+    return tc.is_windows() and cli in WINDOWS_UNSUPPORTED and not os.environ.get(ENV_KEYS[cli])
+
+
 def config_path(cli):
-    env_key = {"claude": "TRIO_CLAUDE_SETTINGS", "grok": "TRIO_GROK_CONFIG", "codex": "TRIO_CODEX_CONFIG",
-               "gemini": "TRIO_GEMINI_SETTINGS"}[cli]
+    env_key = ENV_KEYS[cli]
     if os.environ.get(env_key):
         return Path(os.environ[env_key])
-    home = Path.home()
+    home = tc.home_dir()
     return {"claude": home / ".claude" / "settings.json", "grok": home / ".grok" / "config.toml",
             "codex": home / ".codex" / "config.toml", "gemini": home / ".gemini" / "settings.json"}[cli]
 
 
 def statusline_command():
     here = Path(__file__).resolve().parent / "trio-statusline"
+    if tc.is_windows():                       # a program Windows can start: the .cmd shim next to the script
+        shim = here.with_name("trio-statusline.cmd")
+        return str(shim) if shim.exists() else "trio-statusline.cmd"
     return str(here) if here.exists() else (shutil.which("trio-statusline") or "trio-statusline")
 
 
@@ -57,10 +74,10 @@ def backup(path):
 # ---------- JSON (claude, gemini) -----------------------------------------------------------------
 
 def _load_json(path):
-    if not path.exists() or not path.read_text().strip():
+    if not path.exists() or not tc.read_text(path).strip():
         return {}, None
     try:
-        data = json.loads(path.read_text())
+        data = json.loads(tc.read_text(path))
     except ValueError:
         return None, "is not plain JSON"
     return (data, None) if isinstance(data, dict) else (None, "is not a JSON object")
@@ -69,7 +86,7 @@ def _load_json(path):
 def _write_json(path, data):
     path.parent.mkdir(parents=True, exist_ok=True)
     tmp = path.with_name(path.name + ".trio-tmp")
-    tmp.write_text(json.dumps(data, indent=2) + "\n")
+    tc.write_text(tmp, json.dumps(data, indent=2) + "\n")
     os.replace(tmp, path)
 
 
@@ -84,7 +101,7 @@ def _claude(path, cmd, apply):
     if not apply:
         return "off", ""
     backup(path)
-    data["statusLine"] = {"type": "command", "command": shlex.quote(cmd)}
+    data["statusLine"] = {"type": "command", "command": subprocess.list2cmdline([cmd]) if tc.is_windows() else shlex.quote(cmd)}
     _write_json(path, data)
     return "enabled", str(path)
 
@@ -120,7 +137,7 @@ def _parse_toml(text):
 
 
 def _toml_edit(path, apply, find_existing, make_new):
-    text = path.read_bytes().decode() if path.exists() else ""
+    text = path.read_bytes().decode("utf-8-sig") if path.exists() else ""
     crlf = "\r\n" in text
     text = text.replace("\r\n", "\n")
     try:
@@ -201,6 +218,8 @@ def status_for(cli, apply=False):
     """-> (state, detail). state: on | off | enabled | left alone | not installed."""
     if shutil.which(cli) is None:
         return "not installed", ""
+    if windows_unsupported(cli):
+        return "not supported", "on Windows"
     try:
         # a symlinked config (stow, chezmoi, dotfiles repo) is edited where it really lives, never replaced
         return HANDLERS[cli](Path(os.path.realpath(config_path(cli))), statusline_command(), apply)

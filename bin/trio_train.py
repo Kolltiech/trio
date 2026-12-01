@@ -145,7 +145,7 @@ def parse_tasks(text, n):
 
 
 def load_task_file(path):
-    text = Path(path).read_text()
+    text = tc.read_text(path)
     stripped = text.strip()
     if stripped.startswith("["):
         try:
@@ -255,7 +255,7 @@ class Log:
     def __init__(self, path, run_id):
         self.path, self.run_id = path, run_id
         path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
-        self.fh = open(os.open(str(path), os.O_WRONLY | os.O_CREAT | os.O_APPEND, 0o600), "a")
+        self.fh = open(os.open(str(path), os.O_WRONLY | os.O_CREAT | os.O_APPEND, 0o600), "a", encoding="utf-8", newline="\n")
 
     def write(self, type_, **kw):
         rec = {"t": time.strftime("%Y-%m-%dT%H:%M:%S"), "run": self.run_id, "type": type_}
@@ -269,7 +269,7 @@ class Log:
 
 def read_log(path):
     out = []
-    for line in Path(path).read_text().splitlines():
+    for line in tc.read_text(path).splitlines():
         try:
             out.append(json.loads(line))
         except ValueError:
@@ -420,13 +420,32 @@ def interval_seconds():
 def auto_due(root, now=None):
     now = time.time() if now is None else now
     try:
-        last = float(stamp_path(root).read_text().strip())
+        last = float(tc.read_text(stamp_path(root)).strip())
     except (OSError, ValueError):
         return True
     return now - last >= interval_seconds()
 
 
+def _pid_alive_windows(pid):
+    """os.kill(pid, 0) would send Ctrl-C to that process on Windows, so ask the process table instead."""
+    import ctypes
+    k32 = ctypes.windll.kernel32
+    k32.OpenProcess.restype = ctypes.c_void_p
+    handle = k32.OpenProcess(0x1000, False, int(pid))        # PROCESS_QUERY_LIMITED_INFORMATION
+    if not handle:
+        return k32.GetLastError() == 5                         # access denied: it exists, it is not ours
+    try:
+        code = ctypes.c_uint32()
+        if not k32.GetExitCodeProcess(ctypes.c_void_p(handle), ctypes.byref(code)):
+            return True
+        return code.value == 259                               # STILL_ACTIVE
+    finally:
+        k32.CloseHandle(ctypes.c_void_p(handle))
+
+
 def pid_alive(pid):
+    if tc.is_windows():
+        return _pid_alive_windows(pid)
     try:
         os.kill(pid, 0)
         return True
@@ -444,11 +463,11 @@ def acquire_lock(now=None):
     for _ in range(2):
         try:
             d.mkdir()
-            (d / "pid").write_text(str(os.getpid()))
+            tc.write_text(d / "pid", str(os.getpid()))
             return True
         except FileExistsError:
             try:
-                pid = int((d / "pid").read_text().strip())
+                pid = int(tc.read_text(d / "pid").strip())
             except (OSError, ValueError):
                 pid = 0
             try:
@@ -525,7 +544,7 @@ def main(argv=None):
             return 0
         try:
             stamp_path(root).parent.mkdir(parents=True, exist_ok=True)
-            stamp_path(root).write_text(str(time.time()))     # stamp first: a failing run is not retried hot
+            tc.write_text(stamp_path(root), str(time.time()))     # stamp first: a failing run is not retried hot
             return do_train(root, args, auto=True)
         finally:
             release_lock()

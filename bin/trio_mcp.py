@@ -7,7 +7,7 @@ Add it to your agent, for example:   claude mcp add --scope user trio -- trio-mc
 Only protocol JSON goes to stdout; logs go to stderr. A tool whose CLI is not installed is not listed.
 Env: TRIO_MCP_TIMEOUT (seconds per tool call, default 600), TRIO_MCP_TEAM_TIMEOUT (team_run, default 3000).
 Folders: a `cwd` argument must be inside the folder the server was started in, or inside a folder listed in
-TRIO_REPOS or TRIO_MCP_ROOTS (colon separated); anything else is refused.
+TRIO_REPOS or TRIO_MCP_ROOTS (colon separated; semicolon on Windows); anything else is refused.
 Privacy: prompts are sent to the cloud CLIs you installed; do not send secrets, credentials, health or
 customer data through these tools.
 """
@@ -74,10 +74,12 @@ def log(msg):
 
 
 def team_exe():
+    """The `team` script next to this file. Only that one on Windows: `which team` would find the .cmd shim, and
+    a task must never be an argument of a .cmd program (cmd.exe would parse it); there it is run with Python."""
     here = Path(__file__).resolve().parent / "team"
     if here.is_file() and os.access(here, os.X_OK):
         return str(here)
-    return shutil.which("team")
+    return None if tc.is_windows() else shutil.which("team")
 
 
 def availability():
@@ -108,23 +110,32 @@ def start_dir():
     return os.path.realpath(START_DIR or tc.getcwd())
 
 
+def _norm(path):
+    return os.path.normcase(os.path.realpath(os.path.expanduser(path)))
+
+
+def _too_broad(path):
+    """The folder where the server started is not allowed on its own when it is the filesystem root, a drive
+    root or the home folder."""
+    return os.path.dirname(path) == path or path == _norm("~")
+
+
 def allowed_roots():
     """Folders a tool call may run in: where the server was started, plus any in TRIO_REPOS / TRIO_MCP_ROOTS."""
     roots = []
-    start = start_dir()
-    extra = [os.path.realpath(os.path.expanduser(p.strip())) for p in os.environ.get("TRIO_MCP_ROOTS", "").split(":") if p.strip()]
-    if start not in ("/", os.path.realpath(os.path.expanduser("~"))) or start in extra:
+    start = os.path.normcase(start_dir())
+    extra = [_norm(p) for p in tc.pathsep_split(os.environ.get("TRIO_MCP_ROOTS", ""))]
+    if not _too_broad(start) or start in extra:
         roots.append(start)             # a start folder of / or $HOME is too broad unless TRIO_MCP_ROOTS names it
     for key in ("TRIO_REPOS", "TRIO_MCP_ROOTS"):
-        for part in os.environ.get(key, "").split(":"):
-            if part.strip():
-                roots.append(os.path.realpath(os.path.expanduser(part.strip())))
+        for part in tc.pathsep_split(os.environ.get(key, "")):
+            roots.append(_norm(part))
     return roots
 
 
 def _inside(path, root):
     try:
-        return os.path.commonpath([path, root]) == root
+        return os.path.commonpath([os.path.normcase(path), root]) == root
     except ValueError:
         return False
 
@@ -183,7 +194,7 @@ def call_tool(name, args):
     task, err = _need(args, "task")
     if err:
         return err, True
-    cmd = [team_exe(), "-q"]
+    cmd = ([sys.executable] if tc.is_windows() else []) + [team_exe(), "-q"]
     if name == "team_plan":
         cmd.append("-n")
     else:
@@ -272,6 +283,11 @@ def main(argv=None):
     if sys.stdin is None:
         raise tc.UserError("no standard input (it was closed)")
     real_out = sys.stdout
+    if tc.is_windows():                  # one JSON message per line, LF only, UTF-8 (not the console code page)
+        try:
+            real_out.reconfigure(encoding="utf-8", newline="\n")
+        except (AttributeError, ValueError, OSError):
+            pass
     sys.stdout = sys.stderr              # nothing but protocol JSON may reach the real stdout
     serve(sys.stdin, real_out)
     return 0

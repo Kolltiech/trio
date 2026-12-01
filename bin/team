@@ -188,7 +188,8 @@ def _run_agent(agent, prompt, cwd, edit=False, label=""):
         return _run_agent_inner(agent, prompt, cwd, edit, label)
     except Exception as e:           # an argument that is refused (trio_common.UserError) is an answer, not a crash
         if trio_common is not None and isinstance(e, trio_common.UserError):
-            print("team: %s" % e, file=sys.stderr, flush=True)          # even with -q: a refused value is not a quiet failure
+            if QUIET:        # the caller prints the error otherwise; with -q a refused value must still be seen
+                print("team: %s" % e, file=sys.stderr, flush=True)
             return "", str(e)
         raise
 

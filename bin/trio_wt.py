@@ -62,6 +62,11 @@ def shell_pane(words, shell="cmd"):
     so a bare `node` inside an npm .cmd shim is never looked for in the project folder. /k keeps the pane open as
     a shell when the program exits. `shell` is cmd.exe by its absolute path when it is known. The constants hold no
     user text; `&&` is cmd's own and wt only splits on ';'."""
+    # Windows Terminal joins these tokens with spaces and quotes only a token that contains a space; a quoted
+    # `set` would be looked up as a program. So no word after the shell may hold a space or a quote.
+    for w in words:
+        if not w or any(c in w for c in ' \t"'):
+            raise ValueError("a pane word with a space or a quote: %r" % (w,))
     if not words:
         return [shell, "/d", "/k", "set", HARDEN_VAR]
     return [shell, "/d", "/k", "set", HARDEN_VAR + "&&"] + list(words)

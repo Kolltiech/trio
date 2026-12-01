@@ -61,6 +61,13 @@ def load_agents():
 
 
 class BuilderTests(unittest.TestCase):
+    def test_a_pane_word_with_a_space_or_quote_is_refused(self):
+        # Windows Terminal quotes a token that holds a space; a quoted word after `cmd /k` would change meaning
+        for bad in ("a b", 'a"b', "a\tb", ""):
+            with self.assertRaises(ValueError):
+                trio_wt.shell_pane(["claude", bad])
+        self.assertEqual(trio_wt.shell_pane(["claude", "-n", "proj"])[-3:], ["claude", "-n", "proj"])
+
     def test_layout_with_codex(self):
         cmds = split(trio_wt.build(D, "trio \u00b7 proj", PANES, True))
         common = lambda title: ["-d", D, "--title", title, "--suppressApplicationTitle"]

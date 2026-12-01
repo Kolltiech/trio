@@ -107,7 +107,7 @@ class ResolverTests(unittest.TestCase):
         for path in (os.pathsep.join([str(self.cwd), str(self.real)]), os.pathsep.join([".", str(self.real)]),
                      os.pathsep.join(["", str(self.real)]), os.pathsep.join(["relative", str(self.real)]),
                      os.pathsep.join(['"%s"' % self.cwd, str(self.real)])):
-            self.assertEqual(self.look(path), want, path)
+            self.assertEqual(os.path.normcase(self.look(path)), os.path.normcase(want), path)
 
     def test_nothing_found_means_none_not_a_bare_name(self):
         self.assertIsNone(self.look(os.pathsep.join([str(self.cwd), ".", ""])))
@@ -584,7 +584,8 @@ class ShimTests(IsolatedCase):
     SHELLS = [p for p in (shutil.which("powershell"), shutil.which("pwsh")) if p]    # full paths: the tests narrow PATH
 
     def install(self, shell, bin_dir, extra_env=None, piped=False):
-        env = dict(os.environ, TRIO_BIN_DIR=str(bin_dir), TRIO_PYTHON=sys.executable, **(extra_env or {}))   # the Python under test
+        env = dict(os.environ, TRIO_BIN_DIR=str(bin_dir), TRIO_PYTHON=sys.executable)   # the Python under test
+        env.update(extra_env or {})
         if piped:
             cmd = [shell, "-NoProfile", "-Command", "Get-Content -Raw -LiteralPath '%s' | Invoke-Expression" % (ROOT / "install.ps1")]
         else:
@@ -827,11 +828,13 @@ class PlantedProgramTests(IsolatedCase):
         import trio_mcp
         old = os.getcwd()
         os.chdir(str(self.repo))
-        self.addCleanup(os.chdir, old)
-        for tool in ("ask_gemini", "ask_grok", "ask_codex", "ask_claude"):
-            text, is_err = trio_mcp.call_tool(tool, {"question": "q", "cwd": str(self.repo)})
-            self.assertFalse(is_err, (tool, text))
-            self.clean(tool)
+        try:
+            for tool in ("ask_gemini", "ask_grok", "ask_codex", "ask_claude"):
+                text, is_err = trio_mcp.call_tool(tool, {"question": "q", "cwd": str(self.repo)})
+                self.assertFalse(is_err, (tool, text))
+                self.clean(tool)
+        finally:
+            os.chdir(old)                                  # (a folder we stand in cannot be deleted on Windows)
         r = self.run_script("trio-train", "--tasks", "1", "--dry-run", "--teachers", "grok", cwd=self.repo, stdin="")
         self.assertEqual(r.returncode, 0, r.stderr)
         self.clean("trio train")

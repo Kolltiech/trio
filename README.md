@@ -9,6 +9,11 @@ You bring the CLIs (already logged in to your own accounts). trio is glue: a tmu
 router, an MCP server and a small lesson memory for a local Ollama model. It has no servers, no
 accounts and no dependencies beyond Python 3 and tmux.
 
+![A trio session: Claude on the left, Grok, Codex, Gemini and the local model on the right, the TEAM strip at the bottom](docs/img/session.png)
+
+*One trio session. The screenshots on this page come from a demo project; the agent panes show placeholder
+text where each real CLI starts.*
+
 ## Quick start
 
 ```
@@ -86,6 +91,8 @@ Keep your repos on the Linux side (`~/code`, not `/mnt/c/...`): it is much faste
 `/trio` command to each agent CLI you have (Claude Code, Gemini CLI, Codex; Grok reads the Claude one), so
 you can ask for it from inside an agent. It never replaces a command file you already have.
 
+![trio help: the one-screen cheat sheet](docs/img/help.png)
+
 | Command | What it does |
 |---|---|
 | `trio [-w] [--fresh] [--new] [dir or name]` | Opens a tmux session with Claude, Grok, Gemini, Codex (only when `codex` is installed), a local-model pane and a command strip. A pane whose CLI is missing is a plain shell. With Codex the right half is two columns (Grok over Codex, Gemini over the local model); without it the layout is Claude | Grok / Gemini / local. Bare `trio` always starts a new session where you are. `trio name` finds a folder by name under `TRIO_REPOS` and re-joins its session if one is running; `--new` opens a second session beside it and `--fresh` replaces it. `-w` gives Grok, Gemini and Codex (`codex --worktree`) their own git worktrees so two agents never edit one checkout. |
@@ -98,6 +105,10 @@ you can ask for it from inside an agent. It never replaces a command file you al
 | `trio mcp` / `trio-mcp` | The MCP server (see below). |
 
 ### How `team` routes
+
+`team -n "task"` shows who would do what without running anything:
+
+![team -n prints the plan: kind of task, lead and reviewer](docs/img/team-plan.png)
 
 | Task | Lead | Checked by |
 |---|---|---|
@@ -219,6 +230,8 @@ The lead's own pane is never taken over. `TRIO_LIVE=0` keeps the titles but neve
 files under `~/.local/state/trio/live/` (they contain the prompts and answers).
 
 ## Arrange the panes your way
+
+![The same session after trio layout "claude=40 | codex grok | gemini local"](docs/img/layout.png)
 
 Type these in the TEAM strip at the bottom:
 

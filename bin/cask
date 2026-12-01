@@ -48,7 +48,8 @@ def main(argv):
                 rc = tc.run_tee(args, data, None, [ef])
         if os.path.getsize(out) > 0:
             with open(out, "rb") as of:
-                sys.stdout.flush()
+                if sys.stdout is not None:
+                    sys.stdout.flush()
                 sys.stdout.buffer.write(of.read())
                 sys.stdout.buffer.flush()
             return 0

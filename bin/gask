@@ -37,7 +37,8 @@ def main(argv):
     except (AttributeError, ValueError):
         pass
     data = tc.read_stdin_all("gask").encode("utf-8", "surrogateescape")
-    sys.stdout.flush()
+    if sys.stdout is not None:
+        sys.stdout.flush()
     if live:
         with open(live, "ab") as lo, open(live, "ab") as le:
             rc = tc.run_tee(args, data, [lo, sys.stdout.buffer], [le, sys.stderr.buffer])

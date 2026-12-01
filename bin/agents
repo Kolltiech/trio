@@ -1,4 +1,4 @@
-#!/usr/bin/env zsh
+#!/usr/bin/env python3
 # trio [-w] [--fresh] [--new] [dir|name]   (long name: agents)
 # trio help                          the cheat sheet (also: /trio inside an agent)
 # trio setup | doctor | train | mcp   one-time setup, health check, local-model training, MCP server
@@ -37,319 +37,22 @@
 # Keys: Ctrl-b then arrow = move between panes · Ctrl-b z = zoom a pane full-screen (again to undo)
 #       Ctrl-b d = detach (agents keep running) · mouse click/scroll works.
 
-setopt extended_glob
+import os
+import re
+import shlex
+import shutil
+import subprocess
+import sys
+import time
 
-# Settings file: plain KEY=value lines, read as data (never sourced). An environment variable wins.
-trio_load_config() {
-  setopt local_options extended_glob
-  local f="${XDG_CONFIG_HOME:-$HOME/.config}/trio/config" line k v
-  [[ -r "$f" ]] || return 0
-  while IFS= read -r line || [[ -n "$line" ]]; do
-    [[ "$line" == *=* ]] || continue
-    k="${line%%=*}"; v="${line#*=}"
-    k="${k//[[:space:]]/}"
-    [[ "$k" == (TRIO|TEAM|GASK|XASK|CASK|LASK)_[A-Z0-9_]## ]] || continue
-    v="${v##[[:space:]]##}"; v="${v%%[[:space:]]##}"
-    if [[ ${#v} -ge 2 && ( ( "${v[1]}" == '"' && "${v[-1]}" == '"' ) || ( "${v[1]}" == "'" && "${v[-1]}" == "'" ) ) ]]; then v="${v[2,-2]}"; fi
-    [[ -z "${(P)k+x}" ]] && export "$k=$v"
-  done < "$f"
-  return 0
-}
-trio_load_config
+sys.path.insert(0, os.path.dirname(os.path.realpath(__file__)))
+import trio_common as tc   # noqa: E402  (found next to this script, also through the `trio` symlink)
 
-# ---------- shared helpers ------------------------------------------------------------------------
+SELF = os.path.realpath(__file__)
+HERE = os.path.dirname(SELF)
+LAYOUT = 4   # bump when the pane layout changes (a session with a Codex pane is "<LAYOUT>c")
 
-trio_cfg_dir() { print -r -- "${XDG_CONFIG_HOME:-$HOME/.config}/trio"; }
-
-trio_roots() {   # the folders that hold your repos, one per line (only those that exist)
-  local base
-  for base in ${(s.:.)${TRIO_REPOS:-$HOME/Documents/GitHub:$HOME/code:$HOME/src:$HOME/Developer}}; do
-    base="${base/#\~/$HOME}"
-    [[ -d "$base" ]] && print -r -- "$base"
-  done
-}
-
-# trio_resolve <path|name>: sets REPLY to the folder, or says why not and returns 1
-trio_resolve() {
-  setopt local_options extended_glob
-  local arg="$1" base found=""
-  local -a matches
-  if [[ ! -d "$arg" ]]; then
-    for base in ${(f)"$(trio_roots)"}; do
-      if [[ -d "$base/$arg" ]]; then found="$base/$arg"; break; fi
-      matches=("$base"/(#i)${arg}*(N/))
-      if (( ${#matches} == 1 )); then found="${matches[1]}"; break
-      elif (( ${#matches} > 1 )); then
-        echo "trio: '$arg' matches several folders in $base:" >&2
-        printf '  %s\n' "${matches[@]:t}" >&2; return 1
-      fi
-    done
-    [[ -n "$found" ]] || { echo "trio: no folder called '$arg' (looked in ${TRIO_REPOS:-~/Documents/GitHub, ~/code, ~/src, ~/Developer})" >&2; return 1; }
-    arg="$found"
-  fi
-  REPLY="$(cd "$arg" 2>/dev/null && pwd)" || { echo "trio: no such directory: $arg" >&2; return 1; }
-}
-
-trio_remember() {   # projects you opened, newest first
-  local f="$(trio_cfg_dir)/recent" d="$1"
-  local -a keep
-  mkdir -p "${f:h}" 2>/dev/null || return 0
-  [[ -r "$f" ]] && keep=("${(@f)$(<"$f")}")
-  keep=("$d" "${(@)keep:#$d}")
-  print -rl -- "${(@)keep[1,30]}" > "$f"
-}
-
-trio_projects() {   # recent ones first, then every git repo under the repo folders; one per line
-  local f="$(trio_cfg_dir)/recent" base d
-  local -a out
-  if [[ -r "$f" ]]; then for d in "${(@f)$(<"$f")}"; do [[ -d "$d" ]] && out+=("$d"); done; fi
-  for base in ${(f)"$(trio_roots)"}; do
-    for d in "$base"/*(N/); do [[ -e "$d/.git" ]] && out+=("$d"); done
-  done
-  (( ${#out} )) && print -rl -- "${(@u)out}"
-}
-
-# trio_pick_project: a numbered list you can narrow by typing part of a name. Sets REPLY.
-trio_pick_project() {
-  local -a all show
-  local filter="" choice d i
-  all=("${(@f)$(trio_projects)}")
-  all=("${(@)all:#}")
-  (( ${#all} )) || { echo "trio: no projects found (looked for git repos in: ${(j:, :)${(f)"$(trio_roots)"}})" >&2; return 1; }
-  while true; do
-    show=()
-    for d in "${all[@]}"; do [[ -z "$filter" || "${d:t:l}" == *"${filter:l}"* ]] && show+=("$d"); done
-    if [[ -n "$filter" ]]; then
-      if (( ${#show} == 1 )); then REPLY="${show[1]}"; return 0; fi
-      if (( ${#show} == 0 )); then echo "  nothing matches '$filter'"; filter=""; continue; fi
-    fi
-    i=0
-    for d in "${(@)show[1,20]}"; do (( i++ )); printf '  %2d  %-28s %s\n' $i "${d:t}" "${d/#$HOME/~}"; done
-    (( ${#show} > 20 )) && echo "      ... $(( ${#show} - 20 )) more: type part of a name"
-    read "choice?project number, or part of its name (Enter cancels): " || return 1
-    [[ -z "$choice" ]] && return 1
-    if [[ "$choice" == <-> ]]; then
-      if (( choice >= 1 && choice <= ${#show} && choice <= 20 )); then REPLY="${show[choice]}"; return 0; fi
-      echo "  no project number $choice"
-    else
-      filter="$choice"
-    fi
-  done
-}
-
-# trio_agent_cmd <role> <own-worktree 0|1>: the command that starts that agent, or nothing
-trio_agent_cmd() {
-  local c=""
-  case "$1" in
-    claude) command -v claude >/dev/null && c="claude" ;;
-    grok)   command -v grok   >/dev/null && { c="grok";   (( $2 )) && c="grok -w"; } ;;
-    gemini) command -v gemini >/dev/null && {
-              c="gemini"; (( $2 )) && c="gemini -w"
-              # TRIO_GEMINI_APPROVAL: how much Gemini does without asking. Anything else (or unset) keeps its prompts.
-              case "$TRIO_GEMINI_APPROVAL" in auto_edit|yolo) c="$c --approval-mode $TRIO_GEMINI_APPROVAL" ;; esac
-            } ;;
-    codex)  command -v codex  >/dev/null && { c="codex";  (( $2 )) && c="codex --worktree"; } ;;
-    local)
-      c="$TRIO_LOCAL_CMD"
-      if [[ -z "$c" ]]; then
-        if command -v kai >/dev/null; then c="kai"
-        elif command -v lask >/dev/null && lask --available >/dev/null 2>&1; then c="lask -i"; fi
-      fi ;;
-  esac
-  print -r -- "$c"
-}
-
-trio_default_label() {
-  case "$1" in
-    claude) print -r -- 'CLAUDE · lead: specs, architecture, prod, final review' ;;
-    grok)   print -r -- 'GROK · builder / independent reviewer' ;;
-    gemini) print -r -- 'GEMINI · bulk reading / research' ;;
-    codex)  print -r -- 'CODEX · builder / independent reviewer' ;;
-    local)  print -r -- 'LOCAL · free local model' ;;
-    team)   print -r -- 'TEAM · type:  team "your task"   ·   trio project  picks a project   ·   trio help' ;;
-  esac
-}
-
-# trio_on_start <session> <dir>: start-up chores in their own window. TRIO_ON_START (your own script) wins;
-# otherwise a repo with a local model and a teacher CLI gets a background training run when one is due.
-trio_on_start() {
-  local auto_pane
-  if [[ -n "$TRIO_ON_START" ]]; then
-    auto_pane=$(tmux new-window -d -t "${1}:" -n auto -c "$2" -P -F '#{pane_id}')
-    tmux send-keys -t "$auto_pane" "$TRIO_ON_START" C-m
-  elif command -v trio-train >/dev/null && (cd "$2" && trio-train --auto-check) >/dev/null 2>&1; then
-    auto_pane=$(tmux new-window -d -t "${1}:" -n auto -c "$2" -P -F '#{pane_id}')
-    tmux send-keys -t "$auto_pane" "trio-train --auto" C-m
-  fi
-}
-
-# trio sessions, one per line: name<TAB>folder<TAB>clients attached<TAB>created (epoch)
-trio_sessions() {
-  local line n d a c l
-  # tmux turns tabs in -F output into underscores, so split on "|" and keep the folder last
-  for line in "${(@f)$(tmux list-sessions -F '#{session_name}|#{session_attached}|#{session_created}|#{@trio_layout}|#{@trio_dir}' 2>/dev/null)}"; do
-    [[ -n "$line" ]] || continue
-    n="${line%%|*}"; line="${line#*|}"; a="${line%%|*}"; line="${line#*|}"
-    c="${line%%|*}"; line="${line#*|}"; l="${line%%|*}"; d="${line#*|}"
-    [[ -n "$l" || "$n" == ai-* ]] || continue
-    [[ -n "$d" ]] || d="$(tmux display-message -p -t "=${n}:" '#{pane_current_path}' 2>/dev/null)"
-    print -r -- "$n	$d	$a	$c"
-  done
-}
-
-trio_age() {   # seconds -> "5m", "3h", "2d"
-  local s=$1
-  if (( s < 3600 )); then print -r -- "$(( s / 60 ))m"
-  elif (( s < 86400 )); then print -r -- "$(( s / 3600 ))h"
-  else print -r -- "$(( s / 86400 ))d"; fi
-}
-
-trio_list_sessions() {   # prints a numbered table, fills the array `names`
-  local line n d a c i=0 now=$(date +%s) here=""
-  [[ -n "$TMUX" ]] && here="$(tmux display-message -p '#{session_name}' 2>/dev/null)"
-  names=()
-  for line in "${(@f)$(trio_sessions)}"; do
-    [[ -n "$line" ]] || continue
-    n="${line%%	*}"; line="${line#*	}"; d="${line%%	*}"; line="${line#*	}"; a="${line%%	*}"; c="${line#*	}"
-    (( i++ )); names+=("$n")
-    printf '  %2d  %-24s %-34s %s%s\n' $i "${n#ai-}" "${d/#$HOME/~}" "open $(trio_age $(( now - c )))" \
-      "$([[ "$n" == "$here" ]] && print -n ' · this one' || { (( a )) && print -n ' · on screen'; })"
-  done
-  return 0
-}
-
-# trio project [name]: move this session (all agents and the team strip) to a project
-trio_project() {
-  local session dir cur plain wt=0 line pane role c new n confirm=1
-  [[ "$1" == "-y" ]] && { confirm=0; shift; }
-  if [[ -z "$TMUX" ]]; then          # not inside a session: this is just "open that project"
-    if [[ -n "$1" ]]; then exec "$0" "$1"; fi
-    trio_pick_project || exit 0
-    exec "$0" "$REPLY"
-  fi
-  session="$(tmux display-message -p '#{session_name}')"
-  [[ -n "$(tmux show-options -qv -t "=${session}:" @trio_layout 2>/dev/null)" ]] \
-    || { echo "trio project: this is not a trio session" >&2; return 1; }
-  if [[ -n "$1" ]]; then trio_resolve "$1" || return 1; else trio_pick_project || return 0; fi
-  dir="$REPLY"
-  cur="$(tmux show-options -qv -t "=${session}:" @trio_dir 2>/dev/null)"
-  [[ "$dir" == "$cur" ]] && { echo "already in ${dir/#$HOME/~}"; return 0; }
-  plain="$(tmux show-options -qv -t "=${session}:" @trio_plain 2>/dev/null)"
-  if (( confirm )) && [[ "$plain" != 1 && -t 0 ]]; then
-    read -q "?Move this session from ${cur:t} to ${dir:t}? The agents restart there, so their current conversations end. [y/N] " || { echo; return 0; }
-    echo
-  fi
-  [[ "$(tmux show-options -qv -t "=${session}:" @trio_wt 2>/dev/null)" == 1 ]] \
-    && git -C "$dir" rev-parse --is-inside-work-tree >/dev/null 2>&1 && wt=1
-
-  # a live view standing in for an agent goes back first
-  for line in "${(@f)$(tmux list-panes -t "=${session}:agents" -F '#{pane_id} #{@live}')}"; do
-    [[ "${line#* }" == 1 ]] && tmux send-keys -t "${line%% *}" Enter
-  done
-  sleep 0.6
-  for line in "${(@f)$(tmux list-panes -t "=${session}:agents" -F '#{pane_id} #{@role}')}"; do
-    pane="${line%% *}"; role="${line#* }"
-    [[ -z "$role" || "$role" == team ]] && continue
-    tmux respawn-pane -k -c "$dir" -t "$pane"
-    tmux set-option -p -t "$pane" @label "$(trio_default_label "$role")"
-    tmux set-option -p -u -t "$pane" @label0 2>/dev/null
-    c="$(trio_agent_cmd "$role" $wt)"
-    [[ -n "$c" ]] && tmux send-keys -t "$pane" "$c" C-m
-  done
-
-  new="ai-$(print -r -- "${dir:t}" | tr -c 'A-Za-z0-9_-' '-' | sed 's/-*$//')"
-  if [[ "$new" != "$session" ]]; then
-    if tmux has-session -t "=$new" 2>/dev/null; then
-      n=2; while tmux has-session -t "=${new}-$n" 2>/dev/null; do (( n++ )); done
-      new="${new}-$n"
-    fi
-    tmux rename-session -t "=${session}:" "$new" && session="$new"
-  fi
-  tmux set-option -t "${session}" @trio_dir "$dir"
-  tmux set-option -t "${session}" @trio_plain 0
-  local layout_exe="${0:A:h}/trio-layout"; [[ -x "$layout_exe" ]] || layout_exe="$(command -v trio-layout)"
-  [[ -n "$layout_exe" ]] && "$layout_exe" apply -q -t "$session"      # its resize hooks carry the session name
-  tmux kill-window -t "=${session}:auto" 2>/dev/null
-  trio_on_start "$session" "$dir"
-  trio_remember "$dir"
-  # this command runs in the team strip, so the strip follows by typing the cd for you
-  tmux send-keys -t "$TMUX_PANE" "cd ${(q)dir} && clear && trio welcome" C-m
-}
-
-trio_resume() {
-  local -a names
-  local choice
-  trio_list_sessions
-  (( ${#names} )) || { echo "no trio sessions are running. Start one with: trio"; return 0; }
-  if [[ -n "$1" ]]; then choice="$1"
-  else read "choice?session number or name (Enter cancels): " || return 0; fi
-  [[ -z "$choice" ]] && return 0
-  local target=""
-  if [[ "$choice" == <-> ]] && (( choice >= 1 && choice <= ${#names} )); then target="${names[choice]}"
-  else
-    local n; for n in "${names[@]}"; do [[ "$n" == "$choice" || "${n#ai-}" == "$choice" ]] && target="$n"; done
-    [[ -n "$target" ]] || for n in "${names[@]}"; do [[ "${n#ai-}" == "$choice"* ]] && { target="$n"; break; }; done
-  fi
-  [[ -n "$target" ]] || { echo "trio: no session '$choice'" >&2; return 1; }
-  if [[ -n "$TMUX" ]]; then tmux switch-client -t "=$target"; else tmux attach-session -t "=$target"; fi
-}
-
-trio_close() {
-  local -a names targets
-  local choice n here=""
-  [[ -n "$TMUX" ]] && here="$(tmux display-message -p '#{session_name}' 2>/dev/null)"
-  if [[ "$1" == "--all" ]]; then
-    trio_list_sessions
-    (( ${#names} )) || { echo "no trio sessions are running"; return 0; }
-    targets=("${names[@]}")
-  elif [[ -n "$1" ]]; then
-    trio_list_sessions >/dev/null
-    for n in "${names[@]}"; do [[ "$n" == "$1" || "${n#ai-}" == "$1" ]] && targets=("$n"); done
-    [[ "$1" == <-> ]] && (( $1 >= 1 && $1 <= ${#names} )) && targets=("${names[$1]}")
-    (( ${#targets} )) || { echo "trio: no session '$1' (see: trio resume)" >&2; return 1; }
-  elif [[ -n "$here" ]]; then
-    targets=("$here")
-  else
-    trio_list_sessions
-    (( ${#names} )) || { echo "no trio sessions are running"; return 0; }
-    read "choice?close which session? number, name, or 'all' (Enter cancels): " || return 0
-    [[ -z "$choice" ]] && return 0
-    if [[ "$choice" == all ]]; then targets=("${names[@]}")
-    elif [[ "$choice" == <-> ]] && (( choice >= 1 && choice <= ${#names} )); then targets=("${names[choice]}")
-    else for n in "${names[@]}"; do [[ "$n" == "$choice" || "${n#ai-}" == "$choice" ]] && targets=("$n"); done; fi
-    (( ${#targets} )) || { echo "trio: no session '$choice'" >&2; return 1; }
-  fi
-  if [[ -t 0 ]]; then
-    read -q "?Close ${(j:, :)${targets[@]#ai-}}? This ends the agents running there. [y/N] " || { echo; return 0; }
-    echo
-  fi
-  for n in "${targets[@]}"; do [[ "$n" != "$here" ]] && tmux kill-session -t "=$n" && echo "closed ${n#ai-}"; done
-  for n in "${targets[@]}"; do [[ "$n" == "$here" ]] && tmux kill-session -t "=$n"; done
-  return 0
-}
-
-trio_welcome() {
-  local session="" dir="$PWD" plain="" others=0 line
-  if [[ -n "$TMUX" ]]; then
-    session="$(tmux display-message -p '#{session_name}' 2>/dev/null)"
-    plain="$(tmux show-options -qv -t "=${session}:" @trio_plain 2>/dev/null)"
-  fi
-  for line in "${(@f)$(trio_sessions)}"; do [[ -n "$line" && "${line%%	*}" != "$session" ]] && (( others++ )); done
-  if [[ "$plain" == 1 ]]; then
-    echo "trio · plain session in ${dir/#$HOME/~} (no project yet)"
-    echo "  trio project         pick a project: every agent moves there"
-  else
-    echo "trio · ${dir:t}  (${dir/#$HOME/~})"
-    echo "  trio project         switch this session to another project"
-  fi
-  echo "  team \"task\"          hand one task to the team          trio help   every command"
-  (( others )) && echo "  $others other session(s) running:  trio resume  to switch  ·  trio close  to end one"
-  return 0
-}
-
-trio_help() {
-  cat <<'EOF'
-trio — several AI agents side by side, working as a team
+HELP = r"""trio — several AI agents side by side, working as a team
 
 START
   trio                      a new session right where you are (a plain one outside a repo)
@@ -394,212 +97,867 @@ MORE
   trio mcp                  MCP server, so other tools can call these agents
   <command> -h              details for any command: trio, team, gask, xask, cask, lask, trio-train
   /trio                     this sheet from inside an agent (after: trio help --install-commands)
-EOF
+"""
+
+WSL_MESSAGE = ("trio: sessions need tmux, so on Windows run trio inside WSL2 (Ubuntu); "
+               "see the Windows section of the README: https://github.com/Kolltiech/trio#windows")
+
+
+def native_windows():
+    return os.name == "nt"
+
+
+def need_wsl():
+    """Native Windows has no tmux: say so once, plainly, and exit 1."""
+    if native_windows():
+        print(WSL_MESSAGE, file=sys.stderr)
+        sys.exit(1)
+
+
+# ---------- small helpers -------------------------------------------------------------------------
+
+def out(text=""):
+    sys.stdout.write(text + "\n")
+    sys.stdout.flush()
+
+
+def err(text=""):
+    sys.stderr.write(text + "\n")
+    sys.stderr.flush()
+
+
+def home():
+    return os.environ.get("HOME") or os.path.expanduser("~")
+
+
+def tilde(path):
+    """/home/me/x -> ~/x (a leading $HOME only)."""
+    h = home()
+    return "~" + path[len(h):] if h and path.startswith(h) else path
+
+
+def logical_pwd():
+    """The working directory the way a shell's `pwd` shows it (symlinks kept when $PWD is still right)."""
+    pwd = os.environ.get("PWD")
+    try:
+        if pwd and os.path.isabs(pwd) and os.path.samefile(pwd, "."):
+            return pwd
+    except OSError:
+        pass
+    return os.getcwd()
+
+
+def ask(prompt):
+    """One line from the terminal, or None at end of input."""
+    try:
+        return input(prompt)
+    except EOFError:
+        return None
+
+
+def yes(prompt):
+    a = ask(prompt)
+    return a is not None and a.strip()[:1] in ("y", "Y")
+
+
+def isatty(fd):
+    try:
+        return os.isatty(fd)
+    except (OSError, ValueError):
+        return False
+
+
+def tmux(*args, quiet=False):
+    """Run tmux; returns (exit code, stdout without trailing newlines)."""
+    try:
+        p = subprocess.run(["tmux"] + list(args), stdout=subprocess.PIPE,
+                           stderr=subprocess.DEVNULL if quiet else None, universal_newlines=True)
+    except OSError:
+        return 127, ""
+    return p.returncode, p.stdout.rstrip("\n")
+
+
+def tmux_ok(*args):
+    return tmux(*args, quiet=True)[0] == 0
+
+
+def tmux_out(*args):
+    return tmux(*args, quiet=True)[1]
+
+
+def run_exec(argv):
+    """Replace this process (POSIX) or run to completion and exit with its code (Windows)."""
+    sys.stdout.flush()
+    sys.stderr.flush()
+    if os.name == "nt":
+        sys.exit(subprocess.call(argv))
+    os.execv(argv[0], argv)
+
+
+def run_self(*args):
+    run_exec([sys.executable, SELF] + list(args))
+
+
+def sibling(name):
+    """Path of a trio helper script: next to this one, else on PATH; None when it is not installed."""
+    p = os.path.join(HERE, name)
+    if os.path.isfile(p):
+        return p
+    return shutil.which(name)
+
+
+def run_helper(name, args):
+    exe = sibling(name)
+    if not exe:
+        err("trio: %s is not installed (re-run install.sh)" % name)
+        sys.exit(1)
+    run_exec([sys.executable, exe] + list(args))
+
+
+def session_name(directory):
+    """ai-<folder>: every byte outside A-Za-z0-9_- becomes '-', trailing dashes dropped."""
+    base = os.path.basename(directory.rstrip("/") or "/")
+    s = "".join(chr(b) if (chr(b).isalnum() and b < 128) or chr(b) in "_-" else "-"
+                for b in base.encode("utf-8"))
+    return "ai-" + s.rstrip("-")
+
+
+# ---------- settings, folders, recent projects ----------------------------------------------------
+
+def cfg_dir():
+    return os.path.join(os.environ.get("XDG_CONFIG_HOME") or os.path.join(home(), ".config"), "trio")
+
+
+def roots():
+    """The folders that hold your repos (only those that exist)."""
+    spec = os.environ.get("TRIO_REPOS") or os.pathsep.join(
+        os.path.join(home(), d) for d in ("Documents/GitHub", "code", "src", "Developer"))
+    found = []
+    for base in spec.split(os.pathsep):
+        if not base:
+            continue
+        if base.startswith("~"):
+            base = home() + base[1:]
+        if os.path.isdir(base):
+            found.append(base)
+    return found
+
+
+def real_dirs(base):
+    """Sub-folders of base (not symlinks, no dot-folders), sorted."""
+    try:
+        names = sorted(os.listdir(base))
+    except OSError:
+        return []
+    return [n for n in names if not n.startswith(".") and os.path.isdir(os.path.join(base, n))
+            and not os.path.islink(os.path.join(base, n))]
+
+
+def resolve(arg):
+    """A folder from a path or a name under TRIO_REPOS; None (after saying why) when there is none."""
+    if not os.path.isdir(arg):
+        found = ""
+        for base in roots():
+            if os.path.isdir(os.path.join(base, arg)):
+                found = os.path.join(base, arg)
+                break
+            matches = [n for n in real_dirs(base) if n.lower().startswith(arg.lower())]
+            if len(matches) == 1:
+                found = os.path.join(base, matches[0])
+                break
+            if len(matches) > 1:
+                err("trio: '%s' matches several folders in %s:" % (arg, base))
+                for m in matches:
+                    err("  %s" % m)
+                return None
+        if not found:
+            err("trio: no folder called '%s' (looked in %s)" % (
+                arg, os.environ.get("TRIO_REPOS") or "~/Documents/GitHub, ~/code, ~/src, ~/Developer"))
+            return None
+        arg = found
+    path = os.path.abspath(os.path.join(logical_pwd(), arg))
+    if not os.path.isdir(path):
+        err("trio: no such directory: %s" % arg)
+        return None
+    return path
+
+
+def read_recent():
+    try:
+        with open(os.path.join(cfg_dir(), "recent")) as f:
+            return [l.rstrip("\n") for l in f if l.strip()]
+    except OSError:
+        return []
+
+
+def remember(directory):
+    """Projects you opened, newest first (30 kept)."""
+    keep = [directory] + [d for d in read_recent() if d != directory]
+    try:
+        os.makedirs(cfg_dir(), exist_ok=True)
+        with open(os.path.join(cfg_dir(), "recent"), "w") as f:
+            f.write("".join(d + "\n" for d in keep[:30]))
+    except OSError:
+        pass
+
+
+def projects():
+    """Recent ones first, then every git repo under the repo folders."""
+    found = [d for d in read_recent() if os.path.isdir(d)]
+    for base in roots():
+        for n in real_dirs(base):
+            d = os.path.join(base, n)
+            if os.path.exists(os.path.join(d, ".git")):
+                found.append(d)
+    seen, unique = set(), []
+    for d in found:
+        if d not in seen:
+            seen.add(d)
+            unique.append(d)
+    return unique
+
+
+def pick_project():
+    """A numbered list you can narrow by typing part of a name. Returns the folder or None."""
+    everything = projects()
+    if not everything:
+        err("trio: no projects found (looked for git repos in: %s)" % ", ".join(roots()))
+        return None
+    flt = ""
+    while True:
+        show = [d for d in everything if not flt or flt.lower() in os.path.basename(d).lower()]
+        if flt:
+            if len(show) == 1:
+                return show[0]
+            if not show:
+                out("  nothing matches '%s'" % flt)
+                flt = ""
+                continue
+        for i, d in enumerate(show[:20], 1):
+            out("  %2d  %-28s %s" % (i, os.path.basename(d), tilde(d)))
+        if len(show) > 20:
+            out("      ... %d more: type part of a name" % (len(show) - 20))
+        choice = ask("project number, or part of its name (Enter cancels): ")
+        if not choice:
+            return None
+        if choice.isdigit():
+            n = int(choice)
+            if 1 <= n <= len(show) and n <= 20:
+                return show[n - 1]
+            out("  no project number %s" % choice)
+        else:
+            flt = choice
+
+
+# ---------- agents, labels, start-up chores -------------------------------------------------------
+
+def agent_cmd(role, own_worktree):
+    """The command that starts that agent, or ''."""
+    c = ""
+    if role == "claude":
+        if shutil.which("claude"):
+            c = "claude"
+    elif role == "grok":
+        if shutil.which("grok"):
+            c = "grok -w" if own_worktree else "grok"
+    elif role == "gemini":
+        if shutil.which("gemini"):
+            c = "gemini -w" if own_worktree else "gemini"
+            # TRIO_GEMINI_APPROVAL: how much Gemini does without asking. Anything else (or unset) keeps its prompts.
+            mode = os.environ.get("TRIO_GEMINI_APPROVAL", "")
+            if mode in ("auto_edit", "yolo"):
+                c += " --approval-mode " + mode
+    elif role == "codex":
+        if shutil.which("codex"):
+            c = "codex --worktree" if own_worktree else "codex"
+    elif role == "local":
+        c = os.environ.get("TRIO_LOCAL_CMD", "")
+        if not c:
+            if shutil.which("kai"):
+                c = "kai"
+            elif lask_available():
+                c = "lask -i"
+    return c
+
+
+def lask_available():
+    exe = shutil.which("lask")
+    if not exe:
+        return False
+    try:
+        return subprocess.run([exe, "--available"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                              stdin=subprocess.DEVNULL).returncode == 0
+    except OSError:
+        return False
+
+
+LABELS = {
+    "claude": "CLAUDE · lead: specs, architecture, prod, final review",
+    "grok": "GROK · builder / independent reviewer",
+    "gemini": "GEMINI · bulk reading / research",
+    "codex": "CODEX · builder / independent reviewer",
+    "local": "LOCAL · free local model",
+    "team": 'TEAM · type:  team "your task"   ·   trio project  picks a project   ·   trio help',
 }
 
-# trio help --install-commands: a /trio command for each agent CLI that has a commands folder
-trio_install_commands() {
-  local body='Run the shell command `trio help` and show its output to the user exactly as printed, in a code block. If a question follows, answer it using that help text; otherwise do nothing else.'
-  local wrote=0 f
-  put() {   # put <file> <content>: never replaces a file that differs
-    if [[ -e "$1" ]]; then
-      [[ "$(<"$1")" == "$2" ]] && echo "  already there  $1" || echo "  left alone (different file exists)  $1"
-      return
-    fi
-    mkdir -p "${1:h}" && print -r -- "$2" > "$1" && echo "  added  $1" && wrote=1
-  }
-  [[ -d "$HOME/.claude" ]] && put "$HOME/.claude/commands/trio.md" "---
-description: trio cheat sheet (panes, layout, team, ask helpers, training)
----
-$body
 
-\$ARGUMENTS"
-  [[ -d "$HOME/.gemini" ]] && put "$HOME/.gemini/commands/trio.toml" "description = \"trio cheat sheet (panes, layout, team, ask helpers, training)\"
-prompt = \"\"\"
-$body
+def default_label(role):
+    return LABELS.get(role, "")
 
-{{args}}
-\"\"\""
-  [[ -d "$HOME/.codex" ]] && put "$HOME/.codex/prompts/trio.md" "$body
 
-\$ARGUMENTS"
-  echo "Claude Code and Gemini: type /trio. Grok reads the Claude command file too. Codex: /prompts:trio (if your version supports custom prompts). Restart an agent to pick it up."
-}
+def on_start(session, directory):
+    """Start-up chores in their own window. TRIO_ON_START (your own script) wins; otherwise a repo with a
+    local model and a teacher CLI gets a background training run when one is due."""
+    cmd = os.environ.get("TRIO_ON_START", "")
+    if cmd:
+        pane = tmux_out("new-window", "-d", "-t", session + ":", "-n", "auto", "-c", directory, "-P", "-F", "#{pane_id}")
+        tmux("send-keys", "-t", pane, cmd, "C-m")
+        return
+    train = shutil.which("trio-train")
+    if train:
+        try:
+            due = subprocess.run([train, "--auto-check"], cwd=directory, stdin=subprocess.DEVNULL,
+                                 stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL).returncode == 0
+        except OSError:
+            due = False
+        if due:
+            pane = tmux_out("new-window", "-d", "-t", session + ":", "-n", "auto", "-c", directory, "-P", "-F", "#{pane_id}")
+            tmux("send-keys", "-t", pane, "trio-train --auto", "C-m")
 
-# subcommands: trio help | project | resume | close | setup | doctor | train | mcp | layout | swap | save | live
-case "$1" in
-  help)
-    if [[ "$2" == "--install-commands" ]]; then trio_install_commands; else trio_help; fi
-    exit 0 ;;
-  project|open)    shift; trio_project "$@"; exit $? ;;
-  resume|sessions) shift; trio_resume "$@"; exit $? ;;
-  close)           shift; trio_close "$@"; exit $? ;;
-  welcome)         trio_welcome; exit 0 ;;
-  live)
-    shift
-    exe="${0:A:h}/trio-live"; [[ -x "$exe" ]] || exe="$(command -v trio-live)"
-    [[ -n "$exe" ]] || { echo "trio: trio-live is not installed (re-run install.sh)" >&2; exit 1; }
-    exec "$exe" "${@:-reset}" ;;
-  layout|swap|save)
-    sub="$1"; shift
-    here="${0:A:h}"
-    exe="$here/trio-layout"; [[ -x "$exe" ]] || exe="$(command -v trio-layout)"
-    [[ -n "$exe" ]] || { echo "trio: trio-layout is not installed (re-run install.sh)" >&2; exit 1; }
-    case "$sub" in
-      layout) exec "$exe" "$@" ;;
-      *)      exec "$exe" "$sub" "$@" ;;
-    esac ;;
-  setup|doctor|train|mcp)
-    sub="$1"; shift
-    here="${0:A:h}"
-    case "$sub" in doctor) sub=setup; set -- --check "$@" ;; esac
-    exe="$here/trio-$sub"; [[ -x "$exe" ]] || exe="$(command -v trio-$sub)"
-    [[ -n "$exe" ]] || { echo "trio: trio-$sub is not installed (re-run install.sh)" >&2; exit 1; }
-    exec "$exe" "$@" ;;
-esac
-LAYOUT=4   # bump when the pane layout changes (a session with a Codex pane is "${LAYOUT}c")
-worktree=0; fresh=0; another=0
-orig_args=("$@")
-while [[ "$1" == -* ]]; do
-  case "$1" in
-    -w) worktree=1 ;;
-    --fresh) fresh=1 ;;
-    -n|--new) another=1 ;;
-    -h|--help) trio_help; echo; echo "Options and settings in full:"; sed -n '2,38p' "$0" | sed 's/^# \{0,1\}//'; exit 0 ;;
-    *) echo "trio: unknown option $1" >&2; exit 2 ;;
-  esac
-  shift
-done
 
-# Which folder?  trio            -> a new session right where you are; pick a project later with `trio project`
-#                trio my-repo    -> a folder of that name (or starting with it) under $TRIO_REPOS
-#                trio ~/x/y      -> that path
-plain=0
-if [[ -z "$1" ]]; then
-  dir="$(pwd)"
-  another=1                                   # like starting a new chat: never lands in a session already running
-  if git -C "$dir" rev-parse --is-inside-work-tree >/dev/null 2>&1; then
-    name="ai-$(basename "$dir" | tr -c 'A-Za-z0-9_-' '-' | sed 's/-*$//')"
-  else
-    plain=1; name="ai-plain"
-  fi
-else
-  trio_resolve "$1" || exit 1
-  dir="$REPLY"
-  name="ai-$(basename "$dir" | tr -c 'A-Za-z0-9_-' '-' | sed 's/-*$//')"
-fi
-(( plain )) || trio_remember "$dir"
+# ---------- sessions ------------------------------------------------------------------------------
 
-have_codex=0; command -v codex >/dev/null && have_codex=1
-layout_id="$LAYOUT"; (( have_codex )) && layout_id="${LAYOUT}c"
+def sessions():
+    """trio sessions: (name, folder, clients attached, created epoch). tmux turns tabs in -F output into
+    underscores, so split on '|' and keep the folder last."""
+    rows = []
+    _, listing = tmux("list-sessions", "-F",
+                      "#{session_name}|#{session_attached}|#{session_created}|#{@trio_layout}|#{@trio_dir}", quiet=True)
+    for line in listing.splitlines():
+        if not line:
+            continue
+        parts = line.split("|", 4) + [""] * 5
+        n, a, c, layout, d = parts[:5]
+        if not (layout or n.startswith("ai-")):
+            continue
+        if not d:
+            d = tmux_out("display-message", "-p", "-t", "=%s:" % n, "#{pane_current_path}")
+        rows.append((n, d, a, c))
+    return rows
 
-attach() {
-  if [[ -n "$TMUX" ]]; then tmux switch-client -t "=$name"; else tmux attach-session -t "=$name"; fi
-}
 
-# trio --new: a second (third, ...) session for the same folder, beside the one already open
-if (( another )) && tmux has-session -t "=$name" 2>/dev/null; then
-  n=2; while tmux has-session -t "=${name}-$n" 2>/dev/null; do (( n++ )); done
-  name="${name}-$n"
-  (( worktree || plain )) || echo "trio: note: this session shares the folder with one already open; use -w if both will edit files" >&2
-fi
+def age(seconds):
+    if seconds < 3600:
+        return "%dm" % (seconds // 60)
+    if seconds < 86400:
+        return "%dh" % (seconds // 3600)
+    return "%dd" % (seconds // 86400)
 
-if tmux has-session -t "=$name" 2>/dev/null; then
-  # Already open and on screen somewhere else: say so and offer the choices instead of silently jumping there
-  if (( ! fresh )) && [[ -t 0 && -t 1 && -z "$TMUX" ]] \
-     && [[ "$(tmux display-message -p -t "=${name}:" '#{session_attached}' 2>/dev/null)" == <1-> ]]; then
-    echo "trio: ${name#ai-} is already open in another window."
-    echo "  Enter         join it here (both windows show the same session)"
-    echo "  n             new, separate session in the same folder"
-    echo "  a repo name   open that repo instead, e.g.  my-app"
-    read "choice?> "
-    case "$choice" in
-      "") ;;
-      n|N|new) exec "$0" --new "${orig_args[@]}" ;;
-      *) flags=(); for a in "${orig_args[@]}"; do [[ "$a" == -* ]] && flags+=("$a"); done
-         exec "$0" "${flags[@]}" "$choice" ;;
-    esac
-  fi
-  have=$(tmux show-options -qv -t "=${name}:" @trio_layout 2>/dev/null)   # "=name" alone is not a valid target here
-  if (( ! fresh )) && [[ "$have" != "$layout_id" ]] && [[ -t 0 ]]; then
-    # a session from an older trio: offer the new layout rather than silently showing the old one
-    read -q "?trio: '$name' was opened by an older version. Rebuild it with the current layout? This closes the agents running in it. [y/N] " && fresh=1
-    echo
-  fi
-  if (( fresh )); then tmux kill-session -t "=$name"; else attach; exit; fi
-fi
 
-wt=""
-if (( worktree )); then
-  if git -C "$dir" rev-parse --is-inside-work-tree >/dev/null 2>&1; then wt=" -w"
-  else echo "trio: $dir is not a git repo, ignoring -w" >&2; fi
-fi
+def as_int(text):
+    try:
+        return int(text)
+    except (TypeError, ValueError):
+        return 0
 
-# size the detached session to the real terminal so the panes keep their proportions on attach
-cols=$(tput cols 2>/dev/null); rows=$(tput lines 2>/dev/null)
-[[ "$cols" == <-> ]] || cols=0
-[[ "$rows" == <-> ]] || rows=0
-(( cols < 80 )) && cols=200
-(( rows < 24 )) && rows=50
 
-claude_pane=$(tmux new-session -d -s "$name" -n agents -c "$dir" -x "$cols" -y "$rows" -P -F '#{pane_id}') \
-  || { echo "trio: could not start tmux session" >&2; exit 1; }
-team_pane=$(tmux split-window -t "$claude_pane" -v -f -l 9 -c "$dir" -P -F '#{pane_id}')
-grok_pane=$(tmux split-window -t "$claude_pane" -h -l 50% -c "$dir" -P -F '#{pane_id}')
-if (( have_codex )); then
-  gemini_pane=$(tmux split-window -t "$grok_pane" -h -l 50% -c "$dir" -P -F '#{pane_id}')
-  codex_pane=$(tmux split-window -t "$grok_pane" -v -l 50% -c "$dir" -P -F '#{pane_id}')
-  kai_pane=$(tmux split-window -t "$gemini_pane" -v -l 50% -c "$dir" -P -F '#{pane_id}')
-else
-  gemini_pane=$(tmux split-window -t "$grok_pane" -v -l 66% -c "$dir" -P -F '#{pane_id}')
-  kai_pane=$(tmux split-window -t "$gemini_pane" -v -l 50% -c "$dir" -P -F '#{pane_id}')
-fi
+def current_session():
+    return tmux_out("display-message", "-p", "#{session_name}") if os.environ.get("TMUX") else ""
 
-tmux set-option -t "$name" mouse on
-tmux set-option -t "$name" @trio_layout "$layout_id"
-tmux set-option -t "$name" @trio_dir "$dir"
-tmux set-option -t "$name" @trio_plain "$plain"
-tmux set-option -t "$name" @trio_wt "$(( ${#wt} > 0 ))"
-tmux set-option -t "$name" history-limit 20000
-tmux set-option -w -t "${name}:agents" pane-border-status top
-tmux set-option -w -t "${name}:agents" pane-border-format ' #{@label} '
-tmux set-option -w -t "${name}:agents" allow-rename off
 
-# agents overwrite the pane title, so the role label lives in a pane option instead
-tmux set-option -p -t "$claude_pane" @label 'CLAUDE · lead: specs, architecture, prod, final review'
-tmux set-option -p -t "$grok_pane"   @label 'GROK · builder / independent reviewer'
-tmux set-option -p -t "$gemini_pane" @label 'GEMINI · bulk reading / research'
-(( have_codex )) && tmux set-option -p -t "$codex_pane" @label 'CODEX · builder / independent reviewer'
-tmux set-option -p -t "$kai_pane"    @label 'LOCAL · free local model'
-tmux set-option -p -t "$team_pane"   @label "$(trio_default_label team)"
+def list_sessions(show=True):
+    """Prints a numbered table; returns the session names in that order."""
+    now = int(time.time())
+    here = current_session()
+    names = []
+    for i, (n, d, a, c) in enumerate(sessions(), 1):
+        names.append(n)
+        note = " · this one" if n == here else (" · on screen" if as_int(a) else "")
+        if show:
+            out("  %2d  %-24s %-34s %s%s" % (i, n[3:] if n.startswith("ai-") else n, tilde(d),
+                                              "open " + age(now - as_int(c)), note))
+    return names
 
-# roles let `trio layout` find the panes; it then applies the saved (or built-in) arrangement and keeps
-# the proportions when the terminal is resized or re-attached
-tmux set-option -p -t "$claude_pane" @role claude
-tmux set-option -p -t "$grok_pane"   @role grok
-tmux set-option -p -t "$gemini_pane" @role gemini
-(( have_codex )) && tmux set-option -p -t "$codex_pane" @role codex
-tmux set-option -p -t "$kai_pane"    @role local
-tmux set-option -p -t "$team_pane"   @role team
-layout_exe="${0:A:h}/trio-layout"; [[ -x "$layout_exe" ]] || layout_exe="$(command -v trio-layout)"
-[[ -n "$layout_exe" ]] && "$layout_exe" apply -q -t "$name"
 
-# send-keys (not a pane command) so a pane drops back to a shell when its agent exits
-local_cmd="$TRIO_LOCAL_CMD"
-if [[ -z "$local_cmd" ]]; then
-  if command -v kai >/dev/null; then local_cmd="kai"
-  elif command -v lask >/dev/null && lask --available >/dev/null 2>&1; then local_cmd="lask -i"; fi
-fi
-command -v claude >/dev/null && tmux send-keys -t "$claude_pane" 'claude' C-m
-command -v grok   >/dev/null && tmux send-keys -t "$grok_pane" "grok$wt" C-m
-gemini_cmd="$(trio_agent_cmd gemini $(( ${#wt} > 0 )))"   # one place builds it, so TRIO_GEMINI_APPROVAL applies here too
-[[ -n "$gemini_cmd" ]] && tmux send-keys -t "$gemini_pane" "$gemini_cmd" C-m
-(( have_codex )) && tmux send-keys -t "$codex_pane" "codex${wt:+ --worktree}" C-m
-[[ -n "$local_cmd" ]] && tmux send-keys -t "$kai_pane" "$local_cmd" C-m
+def strip_ai(n):
+    return n[3:] if n.startswith("ai-") else n
 
-# start-up chores are for projects; a plain session has nothing to train on yet
-(( plain )) || trio_on_start "$name" "$dir"
-command -v trio >/dev/null && tmux send-keys -t "$team_pane" "clear; trio welcome" C-m
 
-tmux select-pane -t "$team_pane"
-attach
+def project_cmd(args):
+    """trio project [name]: move this session (all agents and the team strip) to a project."""
+    confirm = True
+    if args and args[0] == "-y":
+        confirm = False
+        args = args[1:]
+    if not os.environ.get("TMUX"):          # not inside a session: this is just "open that project"
+        if args:
+            run_self(args[0])
+        d = pick_project()
+        if d is None:
+            return 0
+        run_self(d)
+    session = tmux_out("display-message", "-p", "#{session_name}")
+    if not tmux_out("show-options", "-qv", "-t", "=%s:" % session, "@trio_layout"):
+        err("trio project: this is not a trio session")
+        return 1
+    if args:
+        d = resolve(args[0])
+        if d is None:
+            return 1
+    else:
+        d = pick_project()
+        if d is None:
+            return 0
+    cur = tmux_out("show-options", "-qv", "-t", "=%s:" % session, "@trio_dir")
+    if d == cur:
+        out("already in " + tilde(d))
+        return 0
+    plain = tmux_out("show-options", "-qv", "-t", "=%s:" % session, "@trio_plain")
+    if confirm and plain != "1" and isatty(0):
+        if not yes("Move this session from %s to %s? The agents restart there, so their current conversations end. [y/N] "
+                   % (os.path.basename(cur), os.path.basename(d))):
+            return 0
+    wt = 0
+    if tmux_out("show-options", "-qv", "-t", "=%s:" % session, "@trio_wt") == "1" and is_git_work_tree(d):
+        wt = 1
+
+    # a live view standing in for an agent goes back first
+    for line in tmux_out("list-panes", "-t", "=%s:agents" % session, "-F", "#{pane_id} #{@live}").splitlines():
+        pane, _, live = line.partition(" ")
+        if live == "1":
+            tmux("send-keys", "-t", pane, "Enter")
+    time.sleep(0.6)
+    for line in tmux_out("list-panes", "-t", "=%s:agents" % session, "-F", "#{pane_id} #{@role}").splitlines():
+        pane, _, role = line.partition(" ")
+        if not role or role == "team":
+            continue
+        tmux("respawn-pane", "-k", "-c", d, "-t", pane)
+        tmux("set-option", "-p", "-t", pane, "@label", default_label(role))
+        tmux("set-option", "-p", "-u", "-t", pane, "@label0", quiet=True)
+        c = agent_cmd(role, wt)
+        if c:
+            tmux("send-keys", "-t", pane, c, "C-m")
+
+    new = session_name(d)
+    if new != session:
+        if tmux_ok("has-session", "-t", "=" + new):
+            n = 2
+            while tmux_ok("has-session", "-t", "=%s-%d" % (new, n)):
+                n += 1
+            new = "%s-%d" % (new, n)
+        if tmux("rename-session", "-t", "=%s:" % session, new)[0] == 0:
+            session = new
+    tmux("set-option", "-t", session, "@trio_dir", d)
+    tmux("set-option", "-t", session, "@trio_plain", "0")
+    apply_layout(session)
+    tmux("kill-window", "-t", "=%s:auto" % session, quiet=True)
+    on_start(session, d)
+    remember(d)
+    # this command runs in the team strip, so the strip follows by typing the cd for you
+    tmux("send-keys", "-t", os.environ.get("TMUX_PANE", ""), "cd %s && clear && trio welcome" % shlex.quote(d), "C-m")
+    return 0
+
+
+def apply_layout(session):
+    exe = sibling("trio-layout")
+    if exe:
+        subprocess.call([sys.executable, exe, "apply", "-q", "-t", session])
+
+
+def is_git_work_tree(d):
+    try:
+        return subprocess.run(["git", "-C", d, "rev-parse", "--is-inside-work-tree"], stdout=subprocess.DEVNULL,
+                              stderr=subprocess.DEVNULL, stdin=subprocess.DEVNULL).returncode == 0
+    except OSError:
+        return False
+
+
+def pick_session(names, choice):
+    """A session by number, exact name, name without 'ai-', or unique-ish prefix; '' when none."""
+    target = ""
+    if choice.isdigit() and 1 <= int(choice) <= len(names):
+        return names[int(choice) - 1]
+    for n in names:
+        if n == choice or strip_ai(n) == choice:
+            target = n
+    if not target:
+        for n in names:
+            if strip_ai(n).startswith(choice):
+                return n
+    return target
+
+
+def resume_cmd(args):
+    names = list_sessions()
+    if not names:
+        out("no trio sessions are running. Start one with: trio")
+        return 0
+    if args:
+        choice = args[0]
+    else:
+        choice = ask("session number or name (Enter cancels): ")
+        if choice is None:
+            return 0
+    if not choice:
+        return 0
+    target = pick_session(names, choice)
+    if not target:
+        err("trio: no session '%s'" % choice)
+        return 1
+    if os.environ.get("TMUX"):
+        return tmux("switch-client", "-t", "=" + target)[0]
+    return subprocess.call(["tmux", "attach-session", "-t", "=" + target])
+
+
+def close_cmd(args):
+    here = current_session()
+    arg = args[0] if args else ""
+    targets = []
+    if arg == "--all":
+        names = list_sessions()
+        if not names:
+            out("no trio sessions are running")
+            return 0
+        targets = list(names)
+    elif arg:
+        names = list_sessions(show=False)
+        for n in names:
+            if n == arg or strip_ai(n) == arg:
+                targets = [n]
+        if arg.isdigit() and 1 <= int(arg) <= len(names):
+            targets = [names[int(arg) - 1]]
+        if not targets:
+            err("trio: no session '%s' (see: trio resume)" % arg)
+            return 1
+    elif here:
+        targets = [here]
+    else:
+        names = list_sessions()
+        if not names:
+            out("no trio sessions are running")
+            return 0
+        choice = ask("close which session? number, name, or 'all' (Enter cancels): ")
+        if not choice:
+            return 0
+        if choice == "all":
+            targets = list(names)
+        elif choice.isdigit() and 1 <= int(choice) <= len(names):
+            targets = [names[int(choice) - 1]]
+        else:
+            for n in names:
+                if n == choice or strip_ai(n) == choice:
+                    targets = [n]
+        if not targets:
+            err("trio: no session '%s'" % choice)
+            return 1
+    if isatty(0):
+        if not yes("Close %s? This ends the agents running there. [y/N] " % ", ".join(strip_ai(t) for t in targets)):
+            return 0
+    for n in targets:
+        if n != here and tmux("kill-session", "-t", "=" + n)[0] == 0:
+            out("closed " + strip_ai(n))
+    for n in targets:
+        if n == here:
+            tmux("kill-session", "-t", "=" + n)
+    return 0
+
+
+def welcome():
+    session, plain = "", ""
+    directory = logical_pwd()
+    if os.environ.get("TMUX"):
+        session = tmux_out("display-message", "-p", "#{session_name}")
+        plain = tmux_out("show-options", "-qv", "-t", "=%s:" % session, "@trio_plain")
+    others = sum(1 for s in sessions() if s[0] != session)
+    if plain == "1":
+        out("trio · plain session in %s (no project yet)" % tilde(directory))
+        out("  trio project         pick a project: every agent moves there")
+    else:
+        out("trio · %s  (%s)" % (os.path.basename(directory), tilde(directory)))
+        out("  trio project         switch this session to another project")
+    out('  team "task"          hand one task to the team          trio help   every command')
+    if others:
+        out("  %d other session(s) running:  trio resume  to switch  ·  trio close  to end one" % others)
+    return 0
+
+
+def install_commands():
+    body = ("Run the shell command `trio help` and show its output to the user exactly as printed, in a code block. "
+            "If a question follows, answer it using that help text; otherwise do nothing else.")
+
+    def put(path, content):
+        """Never replaces a file that differs."""
+        if os.path.exists(path):
+            try:
+                same = open(path).read().rstrip("\n") == content.rstrip("\n")
+            except OSError:
+                same = False
+            out(("  already there  " if same else "  left alone (different file exists)  ") + path)
+            return
+        try:
+            os.makedirs(os.path.dirname(path), exist_ok=True)
+            with open(path, "w") as f:
+                f.write(content + "\n")
+            out("  added  " + path)
+        except OSError:
+            pass
+
+    h = home()
+    if os.path.isdir(os.path.join(h, ".claude")):
+        put(os.path.join(h, ".claude", "commands", "trio.md"),
+            "---\ndescription: trio cheat sheet (panes, layout, team, ask helpers, training)\n---\n"
+            + body + "\n\n$ARGUMENTS")
+    if os.path.isdir(os.path.join(h, ".gemini")):
+        put(os.path.join(h, ".gemini", "commands", "trio.toml"),
+            'description = "trio cheat sheet (panes, layout, team, ask helpers, training)"\nprompt = """\n'
+            + body + '\n\n{{args}}\n"""')
+    if os.path.isdir(os.path.join(h, ".codex")):
+        put(os.path.join(h, ".codex", "prompts", "trio.md"), body + "\n\n$ARGUMENTS")
+    out("Claude Code and Gemini: type /trio. Grok reads the Claude command file too. Codex: /prompts:trio "
+        "(if your version supports custom prompts). Restart an agent to pick it up.")
+
+
+def print_help():
+    sys.stdout.write(HELP)
+    sys.stdout.flush()
+
+
+def header_text():
+    """The comment block at the top of this file (lines 2-38), without the leading '# '."""
+    with open(SELF, encoding="utf-8") as f:
+        lines = f.read().split("\n")[1:38]
+    return "\n".join(re.sub(r"^# ?", "", l) for l in lines)
+
+
+# ---------- the session itself --------------------------------------------------------------------
+
+def start_session(args):
+    worktree = fresh = another = False
+    orig_args = list(args)
+    while args and args[0].startswith("-"):
+        a = args[0]
+        if a == "-w":
+            worktree = True
+        elif a == "--fresh":
+            fresh = True
+        elif a in ("-n", "--new"):
+            another = True
+        elif a in ("-h", "--help"):
+            print_help()
+            out()
+            out("Options and settings in full:")
+            out(header_text())
+            return 0
+        else:
+            err("trio: unknown option " + a)
+            return 2
+        args = args[1:]
+
+    need_wsl()
+    # Which folder?  trio            -> a new session right where you are; pick a project later with `trio project`
+    #                trio my-repo    -> a folder of that name (or starting with it) under $TRIO_REPOS
+    #                trio ~/x/y      -> that path
+    plain = 0
+    if not args or not args[0]:
+        directory = logical_pwd()
+        another = True                              # like starting a new chat: never lands in a session already running
+        if is_git_work_tree(directory):
+            name = session_name(directory)
+        else:
+            plain, name = 1, "ai-plain"
+    else:
+        directory = resolve(args[0])
+        if directory is None:
+            return 1
+        name = session_name(directory)
+    if not plain:
+        remember(directory)
+
+    have_codex = bool(shutil.which("codex"))
+    layout_id = "%dc" % LAYOUT if have_codex else str(LAYOUT)
+
+    def attach():
+        if os.environ.get("TMUX"):
+            return tmux("switch-client", "-t", "=" + name)[0]
+        return subprocess.call(["tmux", "attach-session", "-t", "=" + name])
+
+    # trio --new: a second (third, ...) session for the same folder, beside the one already open
+    if another and tmux_ok("has-session", "-t", "=" + name):
+        n = 2
+        while tmux_ok("has-session", "-t", "=%s-%d" % (name, n)):
+            n += 1
+        name = "%s-%d" % (name, n)
+        if not (worktree or plain):
+            err("trio: note: this session shares the folder with one already open; use -w if both will edit files")
+
+    if tmux_ok("has-session", "-t", "=" + name):
+        # Already open and on screen somewhere else: say so and offer the choices instead of silently jumping there
+        if (not fresh and isatty(0) and isatty(1) and not os.environ.get("TMUX")
+                and as_int(tmux_out("display-message", "-p", "-t", "=%s:" % name, "#{session_attached}")) >= 1):
+            out("trio: %s is already open in another window." % strip_ai(name))
+            out("  Enter         join it here (both windows show the same session)")
+            out("  n             new, separate session in the same folder")
+            out("  a repo name   open that repo instead, e.g.  my-app")
+            choice = ask("> ") or ""
+            if choice == "":
+                pass
+            elif choice in ("n", "N", "new"):
+                run_self("--new", *orig_args)
+            else:
+                flags = [a for a in orig_args if a.startswith("-")]
+                run_self(*(flags + [choice]))
+        have = tmux_out("show-options", "-qv", "-t", "=%s:" % name, "@trio_layout")   # "=name" alone is not a valid target here
+        if not fresh and have != layout_id and isatty(0):
+            # a session from an older trio: offer the new layout rather than silently showing the old one
+            if yes("trio: '%s' was opened by an older version. Rebuild it with the current layout? "
+                   "This closes the agents running in it. [y/N] " % name):
+                fresh = True
+        if fresh:
+            tmux("kill-session", "-t", "=" + name)
+        else:
+            return attach()
+
+    wt = ""
+    if worktree:
+        if is_git_work_tree(directory):
+            wt = " -w"
+        else:
+            err("trio: %s is not a git repo, ignoring -w" % directory)
+
+    # size the detached session to the real terminal so the panes keep their proportions on attach
+    cols = rows = 0
+    for fd in (1, 2, 0):
+        try:
+            sz = os.get_terminal_size(fd)
+            cols, rows = sz.columns, sz.lines
+            break
+        except (OSError, ValueError, AttributeError):
+            continue
+    if cols < 80:
+        cols = 200
+    if rows < 24:
+        rows = 50
+
+    if not shutil.which("tmux"):
+        err("trio: tmux is not installed (brew install tmux, or: apt install tmux)")
+        return 1
+    rc, claude_pane = tmux("new-session", "-d", "-s", name, "-n", "agents", "-c", directory,
+                           "-x", str(cols), "-y", str(rows), "-P", "-F", "#{pane_id}")
+    if rc != 0:
+        err("trio: could not start tmux session")
+        return 1
+
+    def split(target, direction, size):
+        return tmux("split-window", "-t", target, direction, "-l", size, "-c", directory, "-P", "-F", "#{pane_id}")[1]
+
+    team_pane = tmux("split-window", "-t", claude_pane, "-v", "-f", "-l", "9", "-c", directory,
+                     "-P", "-F", "#{pane_id}")[1]
+    grok_pane = split(claude_pane, "-h", "50%")
+    if have_codex:
+        gemini_pane = split(grok_pane, "-h", "50%")
+        codex_pane = split(grok_pane, "-v", "50%")
+        kai_pane = split(gemini_pane, "-v", "50%")
+    else:
+        gemini_pane = split(grok_pane, "-v", "66%")
+        kai_pane = split(gemini_pane, "-v", "50%")
+        codex_pane = ""
+
+    tmux("set-option", "-t", name, "mouse", "on")
+    tmux("set-option", "-t", name, "@trio_layout", layout_id)
+    tmux("set-option", "-t", name, "@trio_dir", directory)
+    tmux("set-option", "-t", name, "@trio_plain", str(plain))
+    tmux("set-option", "-t", name, "@trio_wt", "1" if wt else "0")
+    tmux("set-option", "-t", name, "history-limit", "20000")
+    tmux("set-option", "-w", "-t", name + ":agents", "pane-border-status", "top")
+    tmux("set-option", "-w", "-t", name + ":agents", "pane-border-format", " #{@label} ")
+    tmux("set-option", "-w", "-t", name + ":agents", "allow-rename", "off")
+
+    # agents overwrite the pane title, so the role label lives in a pane option instead
+    tmux("set-option", "-p", "-t", claude_pane, "@label", default_label("claude"))
+    tmux("set-option", "-p", "-t", grok_pane, "@label", default_label("grok"))
+    tmux("set-option", "-p", "-t", gemini_pane, "@label", default_label("gemini"))
+    if have_codex:
+        tmux("set-option", "-p", "-t", codex_pane, "@label", default_label("codex"))
+    tmux("set-option", "-p", "-t", kai_pane, "@label", default_label("local"))
+    tmux("set-option", "-p", "-t", team_pane, "@label", default_label("team"))
+
+    # roles let `trio layout` find the panes; it then applies the saved (or built-in) arrangement and keeps
+    # the proportions when the terminal is resized or re-attached
+    tmux("set-option", "-p", "-t", claude_pane, "@role", "claude")
+    tmux("set-option", "-p", "-t", grok_pane, "@role", "grok")
+    tmux("set-option", "-p", "-t", gemini_pane, "@role", "gemini")
+    if have_codex:
+        tmux("set-option", "-p", "-t", codex_pane, "@role", "codex")
+    tmux("set-option", "-p", "-t", kai_pane, "@role", "local")
+    tmux("set-option", "-p", "-t", team_pane, "@role", "team")
+    apply_layout(name)
+
+    # send-keys (not a pane command) so a pane drops back to a shell when its agent exits
+    local_cmd = agent_cmd("local", 0)
+    if shutil.which("claude"):
+        tmux("send-keys", "-t", claude_pane, "claude", "C-m")
+    if shutil.which("grok"):
+        tmux("send-keys", "-t", grok_pane, "grok" + wt, "C-m")
+    gemini_cmd = agent_cmd("gemini", 1 if wt else 0)   # one place builds it, so TRIO_GEMINI_APPROVAL applies here too
+    if gemini_cmd:
+        tmux("send-keys", "-t", gemini_pane, gemini_cmd, "C-m")
+    if have_codex:
+        tmux("send-keys", "-t", codex_pane, "codex" + (" --worktree" if wt else ""), "C-m")
+    if local_cmd:
+        tmux("send-keys", "-t", kai_pane, local_cmd, "C-m")
+
+    # start-up chores are for projects; a plain session has nothing to train on yet
+    if not plain:
+        on_start(name, directory)
+    if shutil.which("trio"):
+        tmux("send-keys", "-t", team_pane, "clear; trio welcome", "C-m")
+
+    tmux("select-pane", "-t", team_pane)
+    return attach()
+
+
+def main(argv):
+    try:
+        sys.stdout.reconfigure(encoding="utf-8", errors="replace")
+        sys.stderr.reconfigure(errors="replace")
+    except (AttributeError, ValueError):
+        pass
+    tc.apply_config()
+    sub = argv[0] if argv else ""
+    rest = argv[1:]
+    # subcommands: trio help | project | resume | close | setup | doctor | train | mcp | layout | swap | save | live
+    if sub == "help":
+        if rest[:1] == ["--install-commands"]:
+            install_commands()
+        else:
+            print_help()
+        return 0
+    if sub in ("project", "open"):
+        need_wsl()
+        return project_cmd(rest)
+    if sub in ("resume", "sessions"):
+        need_wsl()
+        return resume_cmd(rest)
+    if sub == "close":
+        need_wsl()
+        return close_cmd(rest)
+    if sub == "welcome":
+        return welcome()
+    if sub == "live":
+        need_wsl()
+        run_helper("trio-live", rest or ["reset"])
+    if sub in ("layout", "swap", "save"):
+        need_wsl()
+        run_helper("trio-layout", rest if sub == "layout" else [sub] + rest)
+    if sub in ("setup", "doctor", "train", "mcp"):
+        if sub == "doctor":
+            sub, rest = "setup", ["--check"] + rest
+        run_helper("trio-" + sub, rest)
+    return start_session(list(argv))
+
+
+if __name__ == "__main__":
+    try:
+        sys.exit(main(sys.argv[1:]))
+    except KeyboardInterrupt:
+        sys.exit(130)

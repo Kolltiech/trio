@@ -47,7 +47,7 @@ main() {
     *":$BIN:"*) ;;
     *) echo "note: $BIN is not on your PATH. Add this to your shell profile:  export PATH=\"$BIN:\$PATH\"" ;;
   esac
-  for c in tmux zsh claude grok gemini codex; do
+  for c in tmux claude grok gemini codex; do
     command -v "$c" >/dev/null 2>&1 || echo "note: '$c' is not installed (its pane/role is skipped until it is)"
   done
   echo "next: run  trio setup"

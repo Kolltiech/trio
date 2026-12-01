@@ -168,6 +168,100 @@ def live_finish(agent, log, text="", error=""):
         pass
 
 
+# ---------- helpers for the one-shot ask scripts (gask, xask, cask) --------------------------------
+
+def script_help(path, first=2, last=6):
+    """Print the comment block at the top of a script (lines first..last) without the leading '# '."""
+    with open(path, encoding="utf-8") as f:
+        lines = f.read().split("\n")[first - 1:last]
+    print("\n".join(re.sub(r"^# ?", "", l) for l in lines))
+
+
+def live_start(agent, title):
+    """Inside a trio session, ask trio-live to show this call in the agent's pane. Returns the log file to
+    append output to, or "" (not in a session, trio-live not on PATH, or the view is switched off)."""
+    exe = shutil.which("trio-live") if os.environ.get("TMUX_PANE") else None
+    if not exe:
+        return ""
+    try:
+        r = subprocess.run([sys.executable, exe, "start", agent, str(os.getpid()), title],
+                           stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, stdin=subprocess.DEVNULL,
+                           universal_newlines=True, timeout=15)
+    except (OSError, subprocess.TimeoutExpired):
+        return ""
+    return r.stdout.strip()
+
+
+def live_end(agent, rc):
+    exe = shutil.which("trio-live")
+    if exe:
+        try:
+            subprocess.run([sys.executable, exe, "end", agent, str(os.getpid()), str(rc)],
+                           stdin=subprocess.DEVNULL, timeout=15)
+        except (OSError, subprocess.TimeoutExpired):
+            pass
+
+
+def isatty(fd):
+    try:
+        return os.isatty(fd)
+    except (OSError, ValueError):
+        return False
+
+
+def exit_code(rc):
+    """A shell-style exit code (128 + signal) for a child that was killed by a signal."""
+    return 128 - rc if rc < 0 else rc
+
+
+def run_tee(cmd, stdin_data=None, stdout_files=None, stderr_files=None):
+    """Run cmd; copy its stdout to every binary file in stdout_files (None = discard) and its stderr to every
+    file in stderr_files, as the output arrives. stdin_data (bytes) is fed to it; None leaves stdin alone.
+    Returns its exit code, or 127 when the command is not installed."""
+    import threading
+    exe = shutil.which(cmd[0])
+    if not exe:
+        sys.stderr.write("%s: command not found\n" % cmd[0])
+        return 127
+    p = subprocess.Popen([exe] + list(cmd[1:]), stdin=None if stdin_data is None else subprocess.PIPE,
+                         stdout=subprocess.DEVNULL if stdout_files is None else subprocess.PIPE,
+                         stderr=subprocess.PIPE)
+
+    def pump(stream, files):
+        while True:
+            chunk = stream.read1(65536) if hasattr(stream, "read1") else stream.read(65536)
+            if not chunk:
+                break
+            for f in files:
+                try:
+                    f.write(chunk)
+                    f.flush()
+                except (OSError, ValueError):
+                    pass
+
+    threads = [threading.Thread(target=pump, args=(p.stderr, stderr_files or []), daemon=True)]
+    if stdout_files is not None:
+        threads.append(threading.Thread(target=pump, args=(p.stdout, stdout_files), daemon=True))
+    if stdin_data is not None:
+        def feed():
+            try:
+                p.stdin.write(stdin_data)
+                p.stdin.close()
+            except (OSError, ValueError):
+                pass
+        threads.append(threading.Thread(target=feed, daemon=True))
+    for t in threads:
+        t.start()
+    try:
+        rc = p.wait()
+    except KeyboardInterrupt:
+        p.terminate()
+        rc = p.wait()
+    for t in threads:
+        t.join(2)
+    return exit_code(rc)
+
+
 def local_chat(messages, timeout=600, num_ctx=LOCAL_CTX, live_title=None):
     """messages = [{"role","content"}, ...]. Returns (text, error). No tools, no files, no shell.
     live_title: show this call in the local-model pane of a trio session."""

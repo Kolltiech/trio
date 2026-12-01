@@ -1,44 +1,76 @@
-#!/usr/bin/env zsh
+#!/usr/bin/env python3
 # cask "question" [< file]  — one-shot, read-only Codex answer on stdout (no Claude quota).
 #   Use for a second opinion or an independent review from OpenAI's model family:
 #     git diff main... | cask "review this diff for bugs; rank findings HIGH/MED/LOW with file:line"
 #     cask "is the retry logic in src/sync safe under concurrent writers?"   (run from the repo root)
 #   CASK_MODEL=<id> picks a model. Read-only: runs in Codex's read-only sandbox, so it cannot edit files.
-# settings file (KEY=value lines read as data; an environment variable wins)
-trio_load_config() {
-  setopt local_options extended_glob
-  local f="${XDG_CONFIG_HOME:-$HOME/.config}/trio/config" line k v
-  [[ -r "$f" ]] || return 0
-  while IFS= read -r line || [[ -n "$line" ]]; do
-    [[ "$line" == *=* ]] || continue
-    k="${line%%=*}"; v="${line#*=}"
-    k="${k//[[:space:]]/}"
-    [[ "$k" == (TRIO|TEAM|GASK|XASK|CASK|LASK)_[A-Z0-9_]## ]] || continue
-    v="${v##[[:space:]]##}"; v="${v%%[[:space:]]##}"
-    if [[ ${#v} -ge 2 && ( ( "${v[1]}" == '"' && "${v[-1]}" == '"' ) || ( "${v[1]}" == "'" && "${v[-1]}" == "'" ) ) ]]; then v="${v[2,-2]}"; fi
-    [[ -z "${(P)k+x}" ]] && export "$k=$v"
-  done < "$f"
-  return 0
-}
-trio_load_config
-if [[ $# -eq 0 || "$1" == "-h" || "$1" == "--help" ]]; then sed -n '2,6p' "$0" | sed 's/^# \{0,1\}//'; exit 0; fi
-args=(exec -s read-only --skip-git-repo-check --ephemeral)
-[[ -n "$CASK_MODEL" ]] && args+=(-m "$CASK_MODEL")
-out="$(mktemp "${TMPDIR:-/tmp}/cask.XXXXXX")" || exit 1
-trap 'rm -f "$out" "$out.err"' EXIT
-args+=(-o "$out" -)
-# the prompt (and any piped input) goes in on stdin, never on the command line
-# inside a trio session, show this call in the Codex pane (see trio-live)
-live=""; [[ -n "$TMUX_PANE" ]] && command -v trio-live >/dev/null && live="$(trio-live start codex $$ "$*" 2>/dev/null)"
-if [[ -n "$live" ]]; then
-  { print -r -- "$*"; if [[ ! -t 0 ]]; then print; cat; fi; } | codex "${args[@]}" >/dev/null 2> >(tee -a "$live" >"$out.err")
-  rc=$?
-  [[ -s "$out" ]] && { print; cat "$out"; } >> "$live"
-  live_rc=$rc; [[ -s "$out" ]] || live_rc=1
-  trio-live end codex $$ $live_rc
-else
-  { print -r -- "$*"; if [[ ! -t 0 ]]; then print; cat; fi; } | codex "${args[@]}" >/dev/null 2>"$out.err"
-  rc=$?
-fi
-if [[ -s "$out" ]]; then cat "$out"; else tail -c 600 "$out.err" >&2; rm -f "$out.err"; exit $(( rc ? rc : 1 )); fi
-rm -f "$out.err"
+import os
+import sys
+import tempfile
+
+import trio_common as tc
+
+
+def main(argv):
+    tc.apply_config()              # settings file (KEY=value lines read as data; an environment variable wins)
+    if not argv or argv[0] in ("-h", "--help"):
+        tc.script_help(os.path.realpath(__file__))
+        return 0
+    prompt = " ".join(argv)
+    args = ["codex", "exec", "-s", "read-only", "--skip-git-repo-check", "--ephemeral"]
+    if os.environ.get("CASK_MODEL"):
+        args += ["-m", os.environ["CASK_MODEL"]]
+    tmpdir = os.environ.get("TMPDIR") or tempfile.gettempdir()
+    fd, out = tempfile.mkstemp(prefix="cask.", dir=tmpdir)
+    os.close(fd)
+    errfile = out + ".err"
+    args += ["-o", out, "-"]
+    try:
+        # the prompt (and any piped input) goes in on stdin, never on the command line
+        data = (prompt + "\n").encode("utf-8", "surrogateescape")
+        if not tc.isatty(0):
+            try:
+                sys.stdin.reconfigure(errors="surrogateescape")
+            except (AttributeError, ValueError):
+                pass
+            data = (prompt + "\n\n" + tc.read_piped()).encode("utf-8", "surrogateescape")
+        # inside a trio session, show this call in the Codex pane (see trio-live)
+        live = tc.live_start("codex", prompt)
+        if live:
+            with open(live, "ab") as lo, open(errfile, "wb") as ef:
+                rc = tc.run_tee(args, data, None, [lo, ef])
+            if os.path.getsize(out) > 0:
+                with open(live, "ab") as lo, open(out, "rb") as of:
+                    lo.write(b"\n" + of.read())
+            tc.live_end("codex", rc if os.path.getsize(out) > 0 else 1)
+        else:
+            with open(errfile, "wb") as ef:
+                rc = tc.run_tee(args, data, None, [ef])
+        if os.path.getsize(out) > 0:
+            with open(out, "rb") as of:
+                sys.stdout.flush()
+                sys.stdout.buffer.write(of.read())
+                sys.stdout.buffer.flush()
+            return 0
+        try:
+            with open(errfile, "rb") as ef:
+                tail = ef.read()[-600:]
+            sys.stderr.flush()
+            sys.stderr.buffer.write(tail)
+            sys.stderr.buffer.flush()
+        except OSError:
+            pass
+        return rc or 1
+    finally:
+        for p in (out, errfile):
+            try:
+                os.unlink(p)
+            except OSError:
+                pass
+
+
+if __name__ == "__main__":
+    try:
+        sys.exit(main(sys.argv[1:]))
+    except KeyboardInterrupt:
+        sys.exit(130)

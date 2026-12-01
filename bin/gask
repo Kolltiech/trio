@@ -1,35 +1,47 @@
-#!/usr/bin/env zsh
+#!/usr/bin/env python3
 # gask "question" [< file]  — one-shot, read-only Gemini answer on stdout (no Claude quota).
 #   Use for bulky reads where only the conclusion matters and you do not want it in your main agent's context:
 #     gask "which tests failed and why" < build.log
 #     gask "where is the entitlement check enforced in this repo?"     (run from the repo root)
 #   GASK_MODEL=<id> picks a model. Read-only: runs in Gemini's plan mode, so it cannot edit files.
-# settings file (KEY=value lines read as data; an environment variable wins)
-trio_load_config() {
-  setopt local_options extended_glob
-  local f="${XDG_CONFIG_HOME:-$HOME/.config}/trio/config" line k v
-  [[ -r "$f" ]] || return 0
-  while IFS= read -r line || [[ -n "$line" ]]; do
-    [[ "$line" == *=* ]] || continue
-    k="${line%%=*}"; v="${line#*=}"
-    k="${k//[[:space:]]/}"
-    [[ "$k" == (TRIO|TEAM|GASK|XASK|CASK|LASK)_[A-Z0-9_]## ]] || continue
-    v="${v##[[:space:]]##}"; v="${v%%[[:space:]]##}"
-    if [[ ${#v} -ge 2 && ( ( "${v[1]}" == '"' && "${v[-1]}" == '"' ) || ( "${v[1]}" == "'" && "${v[-1]}" == "'" ) ) ]]; then v="${v[2,-2]}"; fi
-    [[ -z "${(P)k+x}" ]] && export "$k=$v"
-  done < "$f"
-  return 0
-}
-trio_load_config
-if [[ $# -eq 0 || "$1" == "-h" || "$1" == "--help" ]]; then sed -n '2,6p' "$0" | sed 's/^# \{0,1\}//'; exit 0; fi
-args=(--approval-mode plan --skip-trust -o text)
-[[ -n "$GASK_MODEL" ]] && args+=(-m "$GASK_MODEL")
-# inside a trio session, show this call in the Gemini pane (see trio-live); otherwise run it directly
-live=""; [[ -n "$TMUX_PANE" ]] && command -v trio-live >/dev/null && live="$(trio-live start gemini $$ "$*" 2>/dev/null)"
-if [[ -n "$live" ]]; then
-  gemini "${args[@]}" -p "$*" 2> >(tee -a "$live" >&2) | tee -a "$live"
-  rc=${pipestatus[1]}
-  trio-live end gemini $$ $rc
-  exit $rc
-fi
-exec gemini "${args[@]}" -p "$*"
+import os
+import shutil
+import sys
+
+import trio_common as tc
+
+
+def main(argv):
+    tc.apply_config()              # settings file (KEY=value lines read as data; an environment variable wins)
+    if not argv or argv[0] in ("-h", "--help"):
+        tc.script_help(os.path.realpath(__file__))
+        return 0
+    prompt = " ".join(argv)
+    args = ["gemini", "--approval-mode", "plan", "--skip-trust", "-o", "text"]
+    if os.environ.get("GASK_MODEL"):
+        args += ["-m", os.environ["GASK_MODEL"]]
+    args += ["-p", prompt]
+    # inside a trio session, show this call in the Gemini pane (see trio-live); otherwise run it directly
+    live = tc.live_start("gemini", prompt)
+    if live:
+        sys.stdout.flush()
+        with open(live, "ab") as lo, open(live, "ab") as le:
+            rc = tc.run_tee(args, None, [lo, sys.stdout.buffer], [le, sys.stderr.buffer])
+        tc.live_end("gemini", rc)
+        return rc
+    exe = shutil.which("gemini")
+    if not exe:
+        sys.stderr.write("gask: gemini is not installed\n")
+        return 127
+    sys.stdout.flush()
+    if os.name == "nt":
+        import subprocess
+        return subprocess.call([exe] + args[1:])
+    os.execv(exe, [exe] + args[1:])
+
+
+if __name__ == "__main__":
+    try:
+        sys.exit(main(sys.argv[1:]))
+    except KeyboardInterrupt:
+        sys.exit(130)

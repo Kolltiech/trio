@@ -1,47 +1,65 @@
-#!/usr/bin/env zsh
+#!/usr/bin/env python3
 # xask "question" [< file]  — one-shot, read-only Grok answer on stdout (no Claude quota).
 #   Use for a second opinion or an independent review from a different model family:
 #     git diff main... | xask "review this diff for bugs; rank findings HIGH/MED/LOW with file:line"
 #     xask "is the retry logic in src/sync safe under concurrent writers?"   (run from the repo root)
 #   XASK_MODEL=<id> picks a model. Read-only: runs in Grok's plan mode, so it cannot edit files.
-# settings file (KEY=value lines read as data; an environment variable wins)
-trio_load_config() {
-  setopt local_options extended_glob
-  local f="${XDG_CONFIG_HOME:-$HOME/.config}/trio/config" line k v
-  [[ -r "$f" ]] || return 0
-  while IFS= read -r line || [[ -n "$line" ]]; do
-    [[ "$line" == *=* ]] || continue
-    k="${line%%=*}"; v="${line#*=}"
-    k="${k//[[:space:]]/}"
-    [[ "$k" == (TRIO|TEAM|GASK|XASK|CASK|LASK)_[A-Z0-9_]## ]] || continue
-    v="${v##[[:space:]]##}"; v="${v%%[[:space:]]##}"
-    if [[ ${#v} -ge 2 && ( ( "${v[1]}" == '"' && "${v[-1]}" == '"' ) || ( "${v[1]}" == "'" && "${v[-1]}" == "'" ) ) ]]; then v="${v[2,-2]}"; fi
-    [[ -z "${(P)k+x}" ]] && export "$k=$v"
-  done < "$f"
-  return 0
-}
-trio_load_config
-if [[ $# -eq 0 || "$1" == "-h" || "$1" == "--help" ]]; then sed -n '2,6p' "$0" | sed 's/^# \{0,1\}//'; exit 0; fi
-args=(--permission-mode plan --output-format plain)
-[[ -n "$XASK_MODEL" ]] && args+=(-m "$XASK_MODEL")
-prompt="$*"
-# inside a trio session, show this call in the Grok pane (see trio-live)
-live=""; [[ -n "$TMUX_PANE" ]] && command -v trio-live >/dev/null && live="$(trio-live start grok $$ "$prompt" 2>/dev/null)"
-run_grok() {
-  if [[ -n "$live" ]]; then
-    grok "$@" 2> >(tee -a "$live" >&2) | tee -a "$live"
-    local rc=${pipestatus[1]}
-    trio-live end grok $$ $rc
-    return $rc
-  fi
-  grok "$@"
-}
-if [[ ! -t 0 ]]; then
-  # piped input can exceed the argv limit, so hand the whole prompt over as a file
-  tmp="$(mktemp "${TMPDIR:-/tmp}/xask.XXXXXX")" || exit 1
-  trap 'rm -f "$tmp"' EXIT
-  { print -r -- "$prompt"; print; cat; } > "$tmp"
-  run_grok "${args[@]}" --prompt-file "$tmp"
-else
-  run_grok "${args[@]}" -p "$prompt"
-fi
+import os
+import shutil
+import subprocess
+import sys
+import tempfile
+
+import trio_common as tc
+
+
+def main(argv):
+    tc.apply_config()              # settings file (KEY=value lines read as data; an environment variable wins)
+    if not argv or argv[0] in ("-h", "--help"):
+        tc.script_help(os.path.realpath(__file__))
+        return 0
+    args = ["grok", "--permission-mode", "plan", "--output-format", "plain"]
+    if os.environ.get("XASK_MODEL"):
+        args += ["-m", os.environ["XASK_MODEL"]]
+    prompt = " ".join(argv)
+    # inside a trio session, show this call in the Grok pane (see trio-live)
+    live = tc.live_start("grok", prompt)
+
+    def run(a):
+        if not live:
+            exe = shutil.which("grok")
+            if not exe:
+                sys.stderr.write("xask: grok is not installed\n")
+                return 127
+            return tc.exit_code(subprocess.call([exe] + a[1:]))
+        sys.stdout.flush()
+        with open(live, "ab") as lo, open(live, "ab") as le:
+            rc = tc.run_tee(a, None, [lo, sys.stdout.buffer], [le, sys.stderr.buffer])
+        tc.live_end("grok", rc)
+        return rc
+
+    if not tc.isatty(0):
+        # piped input can exceed the argv limit, so hand the whole prompt over as a file
+        try:
+            sys.stdin.reconfigure(errors="surrogateescape")
+        except (AttributeError, ValueError):
+            pass
+        piped = tc.read_piped()
+        fd, tmp = tempfile.mkstemp(prefix="xask.", dir=os.environ.get("TMPDIR") or tempfile.gettempdir())
+        try:
+            with os.fdopen(fd, "wb") as f:
+                f.write((prompt + "\n\n" + piped).encode("utf-8", "surrogateescape"))
+            return run(args + ["--prompt-file", tmp])
+        finally:
+            try:
+                os.unlink(tmp)
+            except OSError:
+                pass
+    return run(args + ["-p", prompt])
+
+
+if __name__ == "__main__":
+    try:
+        sys.exit(main(sys.argv[1:]))
+    except KeyboardInterrupt:
+        sys.exit(130)

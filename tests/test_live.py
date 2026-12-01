@@ -81,6 +81,8 @@ class LiveViewTests(unittest.TestCase):
         self.assertIn("last: ✓ review this diff", label)
         self.assertIn("INTERACTIVE-GROK", self.t("capture-pane", "-p", "-t", self.grok))
         self.assertEqual(self.out.read_text().strip(), "STUB-GROK-ANSWER")     # the caller still gets the answer
+        # the helper window is removed a moment after the agent is back: wait for it instead of racing it
+        self.wait(lambda: self.t("list-windows", "-t", "=s:", "-F", "#{window_name}") == "agents", 5)
         self.assertEqual(self.t("list-windows", "-t", "=s:", "-F", "#{window_name}"), "agents")
 
     def test_a_pane_you_are_typing_in_is_not_taken_over(self):

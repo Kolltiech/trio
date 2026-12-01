@@ -974,8 +974,10 @@ class PlantedProgramTests(IsolatedCase):
         # control: without the pane's own `set`, the same shim DOES run the planted node (so the test can see it)
         claude = [p for p in panes if "claude" in p[-1].lower() or any("claude" in x.lower() for x in p)][0]
         bare = [claude[0], "/d", "/c"] + claude[5:]
-        subprocess.run(bare, cwd=str(proj), env=env, capture_output=True, stdin=subprocess.DEVNULL, timeout=60)
-        self.assertTrue(marker.exists(), "control: the planted node should run without the pane's own variable")
+        ctl = subprocess.run(bare, cwd=str(proj), env=env, capture_output=True, text=True, stdin=subprocess.DEVNULL, timeout=60)
+        self.assertTrue(marker.exists(), "control: the planted node should run without the pane's own variable: %r rc=%s out=%r err=%r files=%r env=%r"
+                        % (bare, ctl.returncode, ctl.stdout[-300:], ctl.stderr[-300:], sorted(os.listdir(str(proj))),
+                           env.get("NoDefaultCurrentDirectoryInExePath")))
         # every pane starts with the constant that sets the variable
         for pane in panes:
             self.assertEqual(pane[1:5], ["/d", "/k", "set", "NoDefaultCurrentDirectoryInExePath=1" + ("&&" if len(pane) > 5 else "")])

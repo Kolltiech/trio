@@ -3,7 +3,7 @@ import os
 import sys
 import subprocess
 import unittest
-from helpers import IsolatedCase, BIN
+from helpers import IsolatedCase, BIN, needs_tmux_stub
 
 TMUX_STUB = r'''#!/bin/sh
 echo "$*" >> "$TMUX_LOG"
@@ -17,6 +17,7 @@ exit 0
 '''
 
 
+@needs_tmux_stub
 class AgentsSessionTests(IsolatedCase):
     stubs = ("claude", "grok", "gemini")
 

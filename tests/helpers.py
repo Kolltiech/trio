@@ -20,26 +20,33 @@ sys.path.insert(0, str(BIN))
 
 STUB = '''#!{py}
 import os, sys, time
-name = os.path.basename(sys.argv[0])
+name = os.path.basename(sys.argv[0]).split(".")[0]      # "claude" (POSIX script) or "claude.stub.py" (behind claude.cmd)
 mode = os.environ.get("STUB_" + name.upper(), "ok")
 argv = sys.argv[1:]
+if argv == ["--help"] and name == "claude" and os.environ.get("STUB_CLAUDE_NAMEFLAG"):
+    print("  -n, --name <name>      Set a display name for this session"); sys.exit(0)
 outfile = argv[argv.index("-o") + 1] if name == "codex" and "-o" in argv else None
 if "--prompt-file" in argv:
-    prompt = open(argv[argv.index("--prompt-file") + 1]).read()
+    raw = open(argv[argv.index("--prompt-file") + 1], "rb").read()
 else:
-    prompt = sys.stdin.read()
+    raw = sys.stdin.buffer.read()
+prompt = raw.decode("utf-8", "replace")
+dump = os.environ.get("STUB_STDIN_DUMP")
+if dump:
+    with open(dump + "." + name, "wb") as fh:
+        fh.write(raw)
 log = os.environ.get("STUB_LOG")
 if log:
-    with open(log, "a") as fh:
+    with open(log, "a", encoding="utf-8", newline="\\n") as fh:
         fh.write(name + " " + " ".join(argv) + "\\n")
 pl = os.environ.get("STUB_PROMPT_LOG")
 if pl:
-    with open(pl, "a") as fh:
+    with open(pl, "a", encoding="utf-8", newline="\\n") as fh:
         fh.write("=== " + name + "\\n" + prompt + "\\n")
 ef = os.environ.get("STUB_ERRFILE")
 if ef and log:
-    seen = os.path.exists(ef) and "excerpts" in open(ef).read()
-    with open(log, "a") as fh:
+    seen = os.path.exists(ef) and "excerpts" in open(ef, encoding="utf-8", errors="replace").read()
+    with open(log, "a", encoding="utf-8", newline="\\n") as fh:
         fh.write("NOTICE_BEFORE_CALL=%d\\n" % seen)
 if mode == "flaky":
     cf = os.environ["STUB_COUNT"] + "." + name
@@ -53,8 +60,10 @@ if mode == "sleep":
 if mode == "garbage":
     print("I refuse to follow the format"); sys.exit(0)
 def emit(text):
+    if mode == "echo":
+        sys.stdout.buffer.write(raw); sys.stdout.flush(); return
     if outfile:
-        open(outfile, "w").write(text + "\\n")
+        open(outfile, "w", encoding="utf-8", newline="\\n").write(text + "\\n")
         print("tokens used: 12")        # codex prints a footer on stdout; the answer is the -o file
     else:
         print(text)
@@ -80,8 +89,18 @@ _SYSTEM_PATH = []
 def system_path():
     """PATH for the isolated tests: the system tools, but never a real tmux. Where tmux lives in /usr/bin
     (most Linux), a private folder of links to everything else in /usr/bin and /bin stands in for them,
-    so a test that expects 'no tmux' sees none and tests that want tmux put a stub first."""
+    so a test that expects 'no tmux' sees none and tests that want tmux put a stub first.
+    On Windows: Python's folder, git, and the system folders (cmd.exe, taskkill); none of the agent CLIs."""
     if not _SYSTEM_PATH:
+        if os.name == "nt":
+            root = os.environ.get("SystemRoot", r"C:\Windows")
+            dirs = [os.path.dirname(sys.executable), os.path.join(root, "System32"), root,
+                    os.path.join(root, "System32", "WindowsPowerShell", "v1.0")]
+            git = shutil.which("git")
+            if git:
+                dirs.insert(1, os.path.dirname(git))
+            _SYSTEM_PATH.append(os.pathsep.join(dict.fromkeys(dirs)))
+            return _SYSTEM_PATH[0]
         plain = "/usr/bin:/bin"
         if not shutil.which("tmux", path=plain):
             _SYSTEM_PATH.append(plain)
@@ -107,11 +126,60 @@ def system_path():
     return _SYSTEM_PATH[0]
 
 
-def make_stubs(dirpath, names=("claude", "grok", "gemini")):
-    for n in names:
-        p = Path(dirpath) / n
+def make_stub(dirpath, name, program=None):
+    """A stub CLI called `name`. POSIX: a #! script. Windows: <name>.stub.py behind a <name>.cmd wrapper, so the
+    real .cmd code path (cmd.exe parses the command line) is what the tests exercise."""
+    d = Path(dirpath)
+    if os.name == "nt":
+        with open(str(d / (name + ".stub.py")), "w", encoding="utf-8", newline="\n") as fh:
+            fh.write(STUB.format(py=sys.executable))
+        (d / (name + ".cmd")).write_bytes(('@echo off\r\n"%s" "%%~dp0%s.stub.py" %%*\r\nexit /b %%ERRORLEVEL%%\r\n'
+                                           % (sys.executable, name)).encode("ascii"))
+    else:
+        p = d / name
         p.write_text(STUB.format(py=sys.executable))
         p.chmod(0o755)
+
+
+def make_stubs(dirpath, names=("claude", "grok", "gemini")):
+    for n in names:
+        make_stub(dirpath, n)
+
+
+WT_STUB = '''#!{py}
+import json, os, sys
+def main():
+    with open(os.environ["WT_LOG"], "a", encoding="utf-8", newline="\\n") as fh:
+        fh.write(json.dumps(sys.argv[1:], ensure_ascii=False) + "\\n")
+    return int(os.environ.get("WT_STUB_RC", "0"))
+if __name__ == "__main__":
+    sys.exit(main())
+'''
+
+
+def make_wt_stub(dirpath):
+    """A stub `wt` that records its arguments (one JSON list per call) in $WT_LOG. On Windows it must be a real
+    wt.exe (the real one is an .exe, and a .cmd would, rightly, be refused unusual arguments): a launcher built
+    with the copy of distlib that pip vendors. Returns the path, or None when that cannot be built here."""
+    d = Path(dirpath)
+    if os.name != "nt":
+        p = d / "wt"
+        p.write_text(WT_STUB.format(py=sys.executable))
+        p.chmod(0o755)
+        return p
+    try:
+        from pip._vendor.distlib.scripts import ScriptMaker
+    except Exception:
+        return None
+    with open(str(d / "wtstub.py"), "w", encoding="utf-8", newline="\n") as fh:
+        fh.write(WT_STUB.format(py=sys.executable))
+    sm = ScriptMaker(str(d), str(d))
+    sm.variants = {""}
+    sm.clobber = True
+    sm.make("wt = wtstub:main")
+    exe = d / "wt.exe"
+    os.environ["PYTHONPATH"] = str(d) + os.pathsep + os.environ.get("PYTHONPATH", "")
+    return exe if exe.exists() else None
 
 
 class FakeOllama:
@@ -150,7 +218,12 @@ class FakeOllama:
         self.server.server_close()
 
 
-@unittest.skipIf(os.name == "nt", "POSIX only: stub CLIs are #! scripts and the tests need a POSIX shell and tmux (native Windows is covered by test_windows.py)")
+def needs_tmux_stub(cls):
+    """Tests that drive trio through a POSIX `#!/bin/sh` stub tmux (or a real tmux): not runnable on native Windows,
+    where trio has no tmux at all. Windows sessions are covered by tests/test_wt.py."""
+    return unittest.skipIf(os.name == "nt", "needs tmux (and a POSIX shell), which native Windows does not have")(cls)
+
+
 class IsolatedCase(unittest.TestCase):
     """Fresh XDG dirs, a PATH holding only stub CLIs (+ system tools), no inherited trio settings."""
     stubs = ("claude", "grok", "gemini")
@@ -168,7 +241,10 @@ class IsolatedCase(unittest.TestCase):
                 del os.environ[k]
         os.environ["XDG_CONFIG_HOME"] = str(self.cfg)
         os.environ["XDG_DATA_HOME"] = str(self.data)
-        os.environ["PATH"] = f"{self.stubdir}:{system_path()}"
+        os.environ["PATH"] = f"{self.stubdir}{os.pathsep}{system_path()}"
+        self._home = tempfile.TemporaryDirectory()          # outside self.tmp: the MCP roots are self.tmp
+        self.home = Path(self._home.name).resolve()
+        os.environ["HOME"] = os.environ["USERPROFILE"] = str(self.home)     # nothing may reach the real profile
         os.environ["TRIO_MCP_ROOTS"] = str(self.tmp)       # tool calls may use the temp repos
         os.environ["STUB_LOG"] = str(self.tmp / "stub.log")
         # status-row edits must never reach a real ~/.claude, ~/.grok, ~/.codex or ~/.gemini
@@ -183,6 +259,7 @@ class IsolatedCase(unittest.TestCase):
         os.environ.clear()
         os.environ.update(self._saved)
         self._tmp.cleanup()
+        self._home.cleanup()
 
     def git_repo(self, name="proj", files=None):
         d = self.tmp / name

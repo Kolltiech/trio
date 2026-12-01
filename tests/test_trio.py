@@ -9,6 +9,9 @@ import time
 import unittest
 from helpers import IsolatedCase, BIN, FakeOllama
 
+WIN = os.name == "nt"
+needs_tmux = unittest.skipIf(WIN, "needs tmux (and a POSIX shell stub), which native Windows does not have; the Windows session is tested in test_wt.py")
+
 STUB = r'''#!/bin/sh
 echo "$*" >> "$TMUX_LOG"
 n=0; [ -f "$TMUX_LOG.n" ] && n=$(cat "$TMUX_LOG.n")
@@ -57,7 +60,7 @@ class TrioCase(IsolatedCase):
         self.repos = self.tmp / "repos"
         self.repos.mkdir()
         os.environ["TRIO_REPOS"] = str(self.repos)
-        os.environ["HOME"] = str(self.tmp)
+        os.environ["HOME"] = os.environ["USERPROFILE"] = str(self.tmp)
 
     def repo(self, name):
         d = self.repos / name
@@ -77,6 +80,7 @@ class TrioCase(IsolatedCase):
 
 
 class ResolveTests(TrioCase):
+    @needs_tmux
     def test_exact_name_prefix_and_session_naming(self):
         d = self.repo("My-App")
         self.repo("other")
@@ -88,6 +92,7 @@ class ResolveTests(TrioCase):
         self.assertEqual(self.trio("other").returncode, 0)
         self.assertIn("-s ai-other ", self.tlog())
 
+    @needs_tmux
     def test_exact_name_beats_a_longer_prefix_match(self):
         self.repo("app")
         self.repo("app-two")
@@ -107,6 +112,7 @@ class ResolveTests(TrioCase):
         self.assertEqual(r.returncode, 1)
         self.assertIn("no folder called 'nothing-here'", r.stderr)
 
+    @needs_tmux
     def test_a_path_is_used_as_given_and_odd_characters_become_dashes(self):
         d = self.tmp / "my project.v2"
         d.mkdir()
@@ -114,6 +120,7 @@ class ResolveTests(TrioCase):
         self.assertEqual(r.returncode, 0, r.stderr)
         self.assertIn("-s ai-my-project-v2 ", self.tlog())
 
+    @needs_tmux
     def test_bare_trio_is_plain_outside_a_repo_and_named_inside_one(self):
         plain = self.tmp / "nogit"
         plain.mkdir()
@@ -128,12 +135,14 @@ class ResolveTests(TrioCase):
         self.assertIn("-s ai-inrepo ", self.tlog())
         self.assertIn("@trio_plain 0", self.tlog())
 
+    @needs_tmux
     def test_a_second_session_gets_a_numbered_name(self):
         r = self.git_repo("twice")
         self.has.write_text("ai-twice\nai-twice-2\n")
         self.assertEqual(self.trio(cwd=r).returncode, 0)             # bare trio always starts a new one
         self.assertIn("-s ai-twice-3 ", self.tlog())
 
+    @needs_tmux
     def test_fresh_replaces_and_a_running_session_is_rejoined(self):
         d = self.repo("proj")
         self.has.write_text("ai-proj\n")
@@ -148,6 +157,7 @@ class ResolveTests(TrioCase):
         self.assertIn("new-session -d -s ai-proj", log)
         self.assertLess(log.index("kill-session"), log.index("new-session"))
 
+    @needs_tmux
     def test_worktree_flag_and_unknown_option(self):
         d = self.repo("w")
         self.assertEqual(self.trio("-w", "w").returncode, 0)          # not a git repo (only a .git dir): warning only
@@ -155,6 +165,7 @@ class ResolveTests(TrioCase):
         self.assertEqual(r.returncode, 2)
         self.assertIn("unknown option --bogus", r.stderr)
 
+    @needs_tmux
     def test_recent_list_is_newest_first_and_capped_at_30(self):
         for i in range(32):
             self.repo("p%02d" % i)
@@ -171,6 +182,7 @@ class ResolveTests(TrioCase):
         self.assertEqual(len(set(recent)), 30)
 
 
+@needs_tmux
 class SessionCommandTests(TrioCase):
     def setUp(self):
         super().setUp()
@@ -266,6 +278,7 @@ class HelpTests(TrioCase):
         self.assertEqual((self.tmp / ".claude" / "commands" / "trio.md").read_text(), "mine")
 
 
+@needs_tmux
 class DispatchTests(TrioCase):
     def test_layout_and_live_go_to_their_scripts(self):
         r = self.trio("layout", "--help")
@@ -276,26 +289,33 @@ class DispatchTests(TrioCase):
 
 
 class WindowsTests(TrioCase):
+    """The tmux-only commands say so in one sentence on native Windows (`native_windows` is switched on here, so
+    this runs on every platform). Sessions on Windows are tested in test_wt.py."""
+
     def test_native_windows_message(self):
         import contextlib
         import io
         mod = load_agents()
         mod.native_windows = lambda: True
-        with contextlib.redirect_stderr(io.StringIO()), self.assertRaises(SystemExit) as cm:
-            mod.need_wsl()
+        err = io.StringIO()
+        with contextlib.redirect_stderr(err), self.assertRaises(SystemExit) as cm:
+            mod.need_tmux("trio resume")
         self.assertEqual(cm.exception.code, 1)
+        self.assertIn("needs tmux", err.getvalue())
+        self.assertIn("WSL2", err.getvalue())
 
-    def test_every_session_form_says_wsl2_on_windows(self):
+    def test_every_tmux_only_command_says_so_on_windows(self):
         mod = load_agents()
         mod.native_windows = lambda: True
         import io
         import contextlib
-        for args in ([], ["my-repo"], ["-w", "x"], ["project"], ["resume"], ["close"], ["layout"], ["swap"], ["live"]):
+        for args in (["resume"], ["sessions"], ["close"], ["rename", "x"], ["layout"], ["swap"], ["save"], ["live"]):
             err = io.StringIO()
             with contextlib.redirect_stderr(err), self.assertRaises(SystemExit) as cm:
                 mod.main(list(args))
             self.assertEqual(cm.exception.code, 1, args)
             self.assertIn("WSL2", err.getvalue())
+            self.assertIn("needs tmux", err.getvalue())
             self.assertEqual(len(err.getvalue().strip().splitlines()), 1)
         self.assertEqual(self.tlog(), "")                               # nothing ever reached tmux
 
@@ -315,7 +335,10 @@ class AskScriptTests(TrioCase):
         r = self.run_script("gask", "where", "is it", env={"GASK_MODEL": "m1"}, stdin="")
         self.assertEqual(r.returncode, 0, r.stderr)
         line = (self.tmp / "stub.log").read_text().strip().splitlines()[-1]
-        self.assertEqual(line, "gemini --approval-mode plan --skip-trust -o text -m m1 -p where is it")
+        if WIN:       # gemini is a .cmd here: the question travels on stdin, never in the arguments (see test_windows.py)
+            self.assertEqual(line, "gemini --approval-mode plan --skip-trust -o text -m m1 -p Carry out the instructions given above on stdin.")
+        else:
+            self.assertEqual(line, "gemini --approval-mode plan --skip-trust -o text -m m1 -p where is it")
         h = self.run_script("gask")
         self.assertEqual(h.returncode, 0)
         self.assertIn("one-shot, read-only Gemini answer", h.stdout)
@@ -378,7 +401,7 @@ class SlowPipeTests(TrioCase):
         lines = r.stderr.strip().splitlines()
         self.assertEqual(len(lines), 1, r.stderr)
         self.assertIn("waiting for piped input", lines[0])
-        self.assertIn("</dev/null", lines[0])
+        self.assertIn("< NUL" if WIN else "</dev/null", lines[0])
 
     def test_stdin_wait_gives_up_on_the_first_byte_with_one_line(self):
         r, prompt, took = self.slow("xask", 6, "LATE-DATA\n", env={"TRIO_STDIN_WAIT": "1"})
@@ -404,10 +427,14 @@ class SlowPipeTests(TrioCase):
     def test_gask_hands_slow_piped_input_to_gemini_on_stdin(self):
         r, prompt, _ = self.slow("gask", 4, "SLOW-DATA\n")
         self.assertEqual(r.returncode, 0, r.stderr)
-        self.assertEqual(prompt, "=== gemini\nSLOW-DATA\n\n")
         self.assertEqual(r.stderr, "")
         line = (self.tmp / "stub.log").read_text().strip().splitlines()[-1]
-        self.assertEqual(line, "gemini --approval-mode plan --skip-trust -o text -p q")   # the question is still on argv, the data is not
+        if WIN:     # gemini is a .cmd shim: question and data both travel on stdin, argv holds one fixed sentence
+            self.assertEqual(prompt, "=== gemini\nq\n\nSLOW-DATA\n\n")
+            self.assertEqual(line, "gemini --approval-mode plan --skip-trust -o text -p Carry out the instructions given above on stdin.")
+        else:
+            self.assertEqual(prompt, "=== gemini\nSLOW-DATA\n\n")
+            self.assertEqual(line, "gemini --approval-mode plan --skip-trust -o text -p q")   # the question is still on argv, the data is not
 
     def test_gask_says_it_is_waiting_after_5_seconds(self):
         r, prompt, _ = self.slow("gask", 6.5, "SLOW-DATA\n")
@@ -432,7 +459,7 @@ class SlowPipeTests(TrioCase):
         self.assertGreater(len(data), 1000000)
         r, prompt, _ = self.slow("gask", 0, data)
         self.assertEqual(r.returncode, 0, r.stderr)
-        self.assertEqual(prompt, "=== gemini\n" + data + "\n")
+        self.assertEqual(prompt, ("=== gemini\nq\n\n" if WIN else "=== gemini\n") + data + "\n")
 
     def test_gask_without_input_does_not_leave_gemini_waiting(self):
         t0 = time.time()
@@ -466,6 +493,7 @@ class SlowPipeTests(TrioCase):
         self.assertEqual(p.returncode, 0)
 
 
+@unittest.skipIf(WIN, "drives trio on a pseudo-terminal (pty), which Windows does not have")
 class PromptTests(TrioCase):
     def pty_run(self, args, keys, env=None, cwd=None, wait=6):
         """Run trio on a pseudo-terminal, send keys once it has printed its prompt; returns (output, tmux log)."""
@@ -535,6 +563,7 @@ class PromptTests(TrioCase):
 
 
 class NoTracebackTests(TrioCase):
+    @unittest.skipIf(WIN, "uses POSIX shell syntax (<&-, </dev/null) or deletes the current folder, or needs a pty; see the Windows tests in test_windows.py")
     def test_closed_stdin(self):
         self.listing.write_text("ai-x|0|1|4||/x\n")
         for sub in ("resume", "close"):
@@ -543,6 +572,7 @@ class NoTracebackTests(TrioCase):
             self.assertNotIn("Traceback", r.stderr, sub)
             self.assertNotIn("Traceback", r.stdout, sub)
 
+    @unittest.skipIf(WIN, "uses POSIX shell syntax (<&-, </dev/null) or deletes the current folder, or needs a pty; see the Windows tests in test_windows.py")
     def test_deleted_current_folder(self):
         gone = self.tmp / "gone"
         gone.mkdir()
@@ -558,6 +588,7 @@ class NoTracebackTests(TrioCase):
                     ("trio-mcp", []), ("trio-train", ["--auto-check"]), ("trio-setup", ["--check"]),
                     ("trio-layout", []), ("trio-live", ["reset"]), ("trio-statusline", []))
 
+    @unittest.skipIf(WIN, "uses POSIX shell syntax (<&-, </dev/null) or deletes the current folder, or needs a pty; see the Windows tests in test_windows.py")
     def test_every_entry_point_survives_closed_stdin_and_a_deleted_folder(self):
         gone = self.tmp / "gone"
         for script, args in self.ENTRY_POINTS:
@@ -573,6 +604,7 @@ class NoTracebackTests(TrioCase):
                     self.assertNotEqual(r.returncode, 0, script)
                     self.assertEqual(len(r.stderr.strip().splitlines()), 1, (script, r.stderr))
 
+    @unittest.skipIf(WIN, "uses POSIX shell syntax (<&-, </dev/null) or deletes the current folder, or needs a pty; see the Windows tests in test_windows.py")
     def test_enter_at_a_yes_no_prompt_prints_one_newline(self):
         self.repo("alpha")
         self.has.write_text("ai-alpha\n")
@@ -622,6 +654,7 @@ class LocalNameTests(TrioCase):
         self.assertNotIn('"kai"', r.stdout)
 
 
+@needs_tmux
 class RenameTests(TrioCase):
     inside = {"TMUX": "/tmp/x,1,0", "TMUX_HERE": "ai-alpha", "TMUX_LAYOUT": "4", "TMUX_PANE": "%9"}
 
@@ -699,6 +732,7 @@ class RenameTests(TrioCase):
         self.assertIn("trio rename", self.trio("-h").stdout)
 
 
+@needs_tmux
 class AgentNameTests(TrioCase):
     def claude_with_name(self):
         p = self.stubdir / "claude"

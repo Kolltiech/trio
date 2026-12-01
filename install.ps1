@@ -1,0 +1,99 @@
+# Installs trio on native Windows (no WSL): the scripts in bin\ plus a .cmd launcher for each command.
+#   git clone https://github.com/Kolltiech/trio ; cd trio ; .\install.ps1
+#   irm https://raw.githubusercontent.com/Kolltiech/trio/main/install.ps1 | iex
+# Piped, it clones (or updates) the repo under %LOCALAPPDATA%\trio\repo and installs from there. Safe to run again.
+# Overrides: TRIO_BIN_DIR = where the scripts go (default %USERPROFILE%\.local\bin), TRIO_REPO_URL,
+# TRIO_REPO_REF (pin a tag or commit). It changes nothing outside those folders: no registry, no PATH edit
+# (it prints the one command that adds the folder to your PATH and leaves it to you).
+# Needs Python 3.9 or newer (the `py` launcher or `python`) and git for the piped form.
+# ASCII only on purpose: Windows PowerShell 5.1 reads a file without a byte-order mark as ANSI.
+
+function Install-Trio {
+    $ErrorActionPreference = 'Stop'
+    $homeDir = if ($env:USERPROFILE) { $env:USERPROFILE } else { $HOME }
+    $bin = if ($env:TRIO_BIN_DIR) { $env:TRIO_BIN_DIR } else { Join-Path $homeDir '.local\bin' }
+    $url = if ($env:TRIO_REPO_URL) { $env:TRIO_REPO_URL } else { 'https://github.com/Kolltiech/trio' }
+
+    $here = $null
+    if ($PSScriptRoot) { $here = $PSScriptRoot }
+    if ($here -and (Test-Path -LiteralPath (Join-Path $here 'bin\trio_common.py'))) {
+        $src = $here
+    } else {
+        if (-not (Get-Command git -ErrorAction SilentlyContinue)) { throw 'install: git is needed to fetch trio' }
+        $local = if ($env:LOCALAPPDATA) { $env:LOCALAPPDATA } else { Join-Path $homeDir 'AppData\Local' }
+        $src = Join-Path $local 'trio\repo'
+        if (Test-Path -LiteralPath (Join-Path $src '.git')) {
+            Write-Host "updating $src"
+            git -C $src fetch -q --tags origin
+            if ($LASTEXITCODE -ne 0) { throw 'install: git fetch failed' }
+            if (-not $env:TRIO_REPO_REF) {
+                git -C $src pull --ff-only -q
+                if ($LASTEXITCODE -ne 0) { throw 'install: git pull failed' }
+            }
+        } else {
+            Write-Host "cloning $url into $src"
+            New-Item -ItemType Directory -Force -Path (Split-Path -Parent $src) | Out-Null
+            git clone -q $url $src
+            if ($LASTEXITCODE -ne 0) { throw 'install: git clone failed' }
+        }
+        if ($env:TRIO_REPO_REF) {
+            git -C $src checkout -q $env:TRIO_REPO_REF
+            if ($LASTEXITCODE -ne 0) { throw 'install: git checkout failed' }
+        }
+    }
+
+    # Which Python the launchers use, decided now (not at run time, where a failing script would run twice):
+    # the `py -3` launcher if it works, else `python` if it really is Python 3.9+ (the Microsoft Store
+    # placeholder named python.exe is not).
+    $check = 'import sys; sys.exit(0 if sys.version_info >= (3, 9) else 1)'
+    $runner = $null
+    if (Get-Command py -ErrorAction SilentlyContinue) {
+        & py -3 -c $check 2>$null
+        if ($LASTEXITCODE -eq 0) { $runner = 'py -3' }
+    }
+    if (-not $runner -and (Get-Command python -ErrorAction SilentlyContinue)) {
+        & python -c $check 2>$null
+        if ($LASTEXITCODE -eq 0) { $runner = 'python' }
+    }
+    if (-not $runner) { throw 'install: Python 3.9 or newer is needed (install it from python.org or the Microsoft Store, then run this again)' }
+
+    New-Item -ItemType Directory -Force -Path $bin | Out-Null
+    $n = 0
+    foreach ($f in Get-ChildItem -LiteralPath (Join-Path $src 'bin') -File) {
+        Copy-Item -LiteralPath $f.FullName -Destination (Join-Path $bin $f.Name) -Force
+        $n++
+    }
+
+    # command name -> script it runs. `trio` runs the `agents` script.
+    $commands = [ordered]@{
+        'trio' = 'agents'; 'agents' = 'agents'; 'team' = 'team'; 'gask' = 'gask'; 'xask' = 'xask'; 'cask' = 'cask'
+        'lask' = 'lask'; 'trio-setup' = 'trio-setup'; 'trio-train' = 'trio-train'; 'trio-mcp' = 'trio-mcp'
+        'trio-statusline' = 'trio-statusline'; 'trio-layout' = 'trio-layout'; 'trio-live' = 'trio-live'
+    }
+    $ascii = New-Object System.Text.ASCIIEncoding
+    foreach ($name in $commands.Keys) {
+        $script = $commands[$name]
+        # %* hands every argument on as it was given; the exit code is the script's. CRLF, no byte-order mark.
+        $text = "@echo off`r`n$runner `"%~dp0$script`" %*`r`nexit /b %ERRORLEVEL%`r`n"
+        [System.IO.File]::WriteAllText((Join-Path $bin "$name.cmd"), $text, $ascii)
+    }
+    Write-Host "installed $n files and $($commands.Count) commands (launchers: $runner) -> $bin"
+
+    $onPath = $false
+    foreach ($p in ($env:PATH -split ';')) {
+        if ($p -and ($p.TrimEnd('\') -ieq $bin.TrimEnd('\'))) { $onPath = $true }
+    }
+    if (-not $onPath) {
+        Write-Host "note: $bin is not on your PATH. To add it for your user, run:"
+        Write-Host "  [Environment]::SetEnvironmentVariable('Path', '$bin;' + [Environment]::GetEnvironmentVariable('Path', 'User'), 'User')"
+        Write-Host "then open a new terminal."
+    }
+    foreach ($c in 'wt', 'claude', 'grok', 'gemini', 'codex') {
+        if (-not (Get-Command $c -ErrorAction SilentlyContinue)) {
+            Write-Host "note: '$c' is not installed (its pane/role is skipped until it is)"
+        }
+    }
+    Write-Host 'next: run  trio setup'
+}
+
+Install-Trio

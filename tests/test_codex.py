@@ -4,7 +4,7 @@ import os
 import sys
 import subprocess
 import unittest
-from helpers import IsolatedCase, BIN, FakeOllama, make_stubs
+from helpers import IsolatedCase, BIN, FakeOllama, make_stubs, needs_tmux_stub
 
 import trio_common as tc
 import trio_mcp
@@ -156,6 +156,7 @@ class CodexTeacherTests(CodexCase):
         self.assertIn("codex", r.stdout)
 
 
+@needs_tmux_stub
 class CodexLayoutTests(CodexCase):
     def setUp(self):
         super().setUp()

@@ -49,6 +49,7 @@ import time
 
 sys.path.insert(0, os.path.dirname(os.path.realpath(__file__)))
 import trio_common as tc   # noqa: E402  (found next to this script, also through the `trio` symlink)
+import trio_wt             # noqa: E402
 
 SELF = os.path.realpath(__file__)
 HERE = os.path.dirname(SELF)
@@ -102,19 +103,28 @@ MORE
   /trio                     this sheet from inside an agent (after: trio help --install-commands)
 """
 
-WSL_MESSAGE = ("trio: sessions need tmux, so on Windows run trio inside WSL2 (Ubuntu); "
-               "see the Windows section of the README: https://github.com/Kolltiech/trio#windows")
+README_WINDOWS = "https://github.com/Kolltiech/trio#windows"
+WT_MISSING = ("trio: Windows Terminal (wt) is not installed; install it from the Microsoft Store, "
+              "or run trio inside WSL2 (see the Windows section of the README: %s)" % README_WINDOWS)
+# what is marked in `trio help` on Windows: these need tmux, so they work only under WSL2
+NEEDS_TMUX_LINES = ("  trio resume ", "  trio close ", "  trio rename ", "  trio --fresh ", "  trio --new ",
+                    "  trio layout", "  trio swap ", "  trio save ", "  trio live ", "  title \"", "  status row ",
+                    "  Ctrl-b ", "  mouse ")
 
 
 def native_windows():
-    return os.name == "nt"
+    return tc.is_windows()
 
 
-def need_wsl():
+def need_tmux(what):
     """Native Windows has no tmux: say so once, plainly, and exit 1."""
     if native_windows():
-        print(WSL_MESSAGE, file=sys.stderr)
+        print("trio: `%s` needs tmux, which Windows does not have; it works inside WSL2 (see the Windows section "
+              "of the README: %s)" % (what, README_WINDOWS), file=sys.stderr)
         sys.exit(1)
+
+
+need_wsl = need_tmux      # old name
 
 
 # ---------- small helpers -------------------------------------------------------------------------
@@ -130,6 +140,8 @@ def err(text=""):
 
 
 def home():
+    if native_windows():
+        return os.environ.get("USERPROFILE") or os.path.expanduser("~")
     return os.environ.get("HOME") or os.path.expanduser("~")
 
 
@@ -172,6 +184,18 @@ def ask(prompt):
 
 def read_key():
     """One key without waiting for Enter (zsh's `read -q`); a line of input where there is no terminal."""
+    if native_windows():
+        if sys.stdin is not None and isatty(0):
+            import msvcrt
+            ch = msvcrt.getwch()
+            if ch in ("\x00", "\xe0"):          # a function or arrow key: two codes, take neither
+                msvcrt.getwch()
+                return ""
+            if ch == "\x03":
+                raise KeyboardInterrupt
+            return ch
+        line = sys.stdin.readline() if sys.stdin is not None else ""
+        return line[:1] if line else None
     try:
         import termios
         import tty
@@ -207,10 +231,7 @@ def yes(prompt):
 
 
 def isatty(fd):
-    try:
-        return os.isatty(fd)
-    except (OSError, ValueError):
-        return False
+    return tc.isatty(fd)
 
 
 def tmux(*args, quiet=False):
@@ -249,7 +270,10 @@ def sibling(name):
     p = os.path.join(HERE, name)
     if os.path.isfile(p):
         return p
-    return shutil.which(name)
+    found = shutil.which(name)
+    if found and native_windows() and found.lower().endswith((".cmd", ".bat", ".exe")):
+        return None      # a shim is not a script Python can run; the real scripts sit next to this file
+    return found
 
 
 def run_helper(name, args):
@@ -561,7 +585,7 @@ def project_cmd(args):
     if args and args[0] == "-y":
         confirm = False
         args = args[1:]
-    if not os.environ.get("TMUX"):          # not inside a session: this is just "open that project"
+    if not os.environ.get("TMUX"):          # not inside a session (always the case on Windows): just "open that project"
         if args:
             run_self(args[0])
         d = pick_project()
@@ -773,14 +797,15 @@ def welcome():
     if os.environ.get("TMUX"):
         session = tmux_out("display-message", "-p", "#{session_name}")
         plain = tmux_out("show-options", "-qv", "-t", "=%s:" % session, "@trio_plain")
-    others = sum(1 for s in sessions() if s[0] != session)
+    others = 0 if native_windows() else sum(1 for s in sessions() if s[0] != session)
     named = tmux_out("show-options", "-qv", "-t", "=%s:" % session, "@trio_name") if session else ""
     if plain == "1":
         out("trio · plain session%s in %s (no project yet)" % (" '%s'" % named if named else "", tilde(directory)))
         out("  trio project         pick a project: every agent moves there")
     else:
         out("trio · %s  (%s)" % (named or os.path.basename(directory), tilde(directory)))
-        out("  trio project         switch this session to another project")
+        out("  trio project         open another project in a new window" if native_windows()
+            else "  trio project         switch this session to another project")
     out('  team "task"          hand one task to the team          trio help   every command')
     if others:
         out("  %d other session(s) running:  trio resume  to switch  ·  trio close  to end one" % others)
@@ -823,8 +848,22 @@ def install_commands():
         "(if your version supports custom prompts). Restart an agent to pick it up.")
 
 
+def help_text():
+    """The cheat sheet; on Windows the lines that need tmux (so WSL2) are marked."""
+    if not native_windows():
+        return HELP
+    out = []
+    for line in HELP.split("\n"):
+        if line.startswith(NEEDS_TMUX_LINES):
+            line = line.rstrip() + "   [WSL2 only]"
+        elif line.startswith(("PANES", "KEYS (tmux)", "WHAT THE PANES SHOW")):
+            line = line.rstrip() + "   [WSL2 only: needs tmux]"
+        out.append(line)
+    return "\n".join(out)
+
+
 def print_help():
-    sys.stdout.write(HELP)
+    sys.stdout.write(help_text())
     sys.stdout.flush()
 
 
@@ -864,7 +903,8 @@ def start_session(args):
             return 2
         args = args[1:]
 
-    need_wsl()
+    if native_windows():
+        return start_windows_session(args, worktree)
     # Which folder?  trio            -> a new session right where you are; pick a project later with `trio project`
     #                trio my-repo    -> a folder of that name (or starting with it) under $TRIO_REPOS
     #                trio ~/x/y      -> that path
@@ -1028,6 +1068,92 @@ def start_session(args):
     return attach()
 
 
+def windows_pane_words(role, own_worktree, project=None):
+    """Program and words for one pane on Windows, as a list ([] = a plain shell). No text of the user's goes
+    into a .cmd program's arguments: the project name is checked, TRIO_LOCAL_CMD is checked word by word."""
+    if role == "local":
+        c = os.environ.get("TRIO_LOCAL_CMD", "")
+        if c:
+            words = trio_wt.safe_words(c)
+            if words is None:
+                err("trio: TRIO_LOCAL_CMD has characters that cannot be passed safely to Windows Terminal "
+                    "(only letters, digits and . _ : / \\ ~ = + @ - are allowed); the local pane is a plain shell")
+            return words or []
+        return ["lask", "-i"] if lask_available() else []
+    if role == "claude":
+        if not shutil.which("claude"):
+            return []
+        words = ["claude"]
+        if project and not tc.truthy_off(os.environ.get("TRIO_NAME_AGENTS", "1")) and claude_takes_name():
+            name = project.lstrip("-")
+            if trio_wt.SAFE_PROJECT.match(name):
+                words += ["-n", name]
+        return words
+    if not shutil.which(role):
+        return []
+    words = [role]
+    if role == "grok" and own_worktree:
+        words.append("-w")
+    elif role == "gemini":
+        if own_worktree:
+            words.append("-w")
+        mode = os.environ.get("TRIO_GEMINI_APPROVAL", "")
+        if mode in ("auto_edit", "yolo"):
+            words += ["--approval-mode", mode]
+    elif role == "codex" and own_worktree:
+        words.append("--worktree")
+    return words
+
+
+def start_windows_session(args, worktree):
+    """trio on native Windows: one Windows Terminal window, panes laid out like the tmux session."""
+    plain = False
+    if not args or not args[0]:
+        directory = logical_pwd()
+        plain = not is_git_work_tree(directory)
+    else:
+        directory = resolve(args[0])
+        if directory is None:
+            return 1
+    wt = shutil.which("wt")
+    if not wt:
+        err(WT_MISSING)
+        return 1
+    try:
+        directory = trio_wt.check_dir(directory)
+    except tc.UserError as e:
+        err("trio: %s" % e)
+        return 1
+    if os.environ.get("TRIO_ON_START"):
+        err("trio: TRIO_ON_START needs tmux (WSL2), so it is not run here")
+    if not plain:
+        remember(directory)
+    own = worktree
+    if worktree and (plain or not is_git_work_tree(directory)):
+        err("trio: %s is not a git repo, ignoring -w" % directory)
+        own = False
+    project = os.path.basename(directory.rstrip("\\/")) or "project"
+    have_codex = bool(shutil.which("codex"))
+    team_words = ["trio", "welcome"] if shutil.which("trio") else []
+    panes = {r: (default_label(r), windows_pane_words(r, own, None if (r != "claude" or plain) else project))
+             for r in ("claude", "grok", "gemini", "codex", "local")}
+    panes["team"] = (default_label("team"), team_words)
+    title = "trio" if plain else "trio \u00b7 %s" % project
+    try:
+        tokens = trio_wt.build(directory, title, panes, have_codex)
+        argv = tc.launch_argv([wt] + tokens)
+    except tc.UserError as e:
+        err("trio: %s" % e)
+        return 1
+    sys.stdout.flush()
+    sys.stderr.flush()
+    try:
+        return subprocess.call(argv)
+    except OSError as e:
+        err("trio: could not start Windows Terminal: %s" % e)
+        return 1
+
+
 def main(argv):
     try:
         sys.stdout.reconfigure(encoding="utf-8", errors="replace")
@@ -1045,24 +1171,23 @@ def main(argv):
             print_help()
         return 0
     if sub in ("project", "open"):
-        need_wsl()
-        return project_cmd(rest)
+        return project_cmd(rest)       # outside a tmux session (always, on Windows) it opens the picked project
     if sub in ("resume", "sessions"):
-        need_wsl()
+        need_tmux("trio resume")
         return resume_cmd(rest)
     if sub == "close":
-        need_wsl()
+        need_tmux("trio close")
         return close_cmd(rest)
     if sub == "rename":
-        need_wsl()
+        need_tmux("trio rename")
         return rename_cmd(rest)
     if sub == "welcome":
         return welcome()
     if sub == "live":
-        need_wsl()
+        need_tmux("trio live")
         run_helper("trio-live", rest or ["reset"])
     if sub in ("layout", "swap", "save"):
-        need_wsl()
+        need_tmux("trio " + sub)
         run_helper("trio-layout", rest if sub == "layout" else [sub] + rest)
     if sub in ("setup", "doctor", "train", "mcp"):
         if sub == "doctor":

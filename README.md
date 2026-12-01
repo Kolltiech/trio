@@ -59,7 +59,7 @@ off. Grok, Gemini CLI and Codex have no start-up option for a session name, so t
 not type anything into their panes). `trio rename` does not rename a running Claude; type `/rename <name>` in
 it to match.
 
-Needs macOS, Linux or Windows with WSL2 (see [Windows](#windows)), `python3` (3.9+), `git`, [tmux](https://github.com/tmux/tmux) and at
+Needs macOS, Linux or Windows (native with Windows Terminal, or WSL2; see [Windows](#windows)), `python3` (3.9+), `git`, [tmux](https://github.com/tmux/tmux) and at
 least one of the `claude`, `grok`, `gemini` and `codex` CLIs. [Ollama](https://ollama.com) is optional and adds
 a free local model. Missing CLIs are skipped.
 
@@ -71,19 +71,55 @@ not on your PATH. Running it again updates.
 
 ## Windows
 
-trio runs on Windows inside WSL2, the Linux layer Microsoft ships with Windows 10 and 11. Native Windows
-(PowerShell, `cmd`) is not supported yet: sessions need tmux, which Windows does not have, so `trio` there
-prints a short message pointing you here.
+trio runs natively on Windows 10 and 11 (PowerShell or `cmd`, no WSL), and also inside WSL2 exactly as on Linux.
 
-1. In an administrator PowerShell, run `wsl --install -d Ubuntu`, restart if asked, and open the Ubuntu app.
-2. Inside Ubuntu, install the basics: `sudo apt update && sudo apt install -y tmux git python3 curl`.
-3. Install the agent CLIs you use (`claude`, `grok`, `gemini`, `codex`) inside Ubuntu too, following each one's
-   Linux instructions, and log in there. CLIs installed on the Windows side are not visible to trio.
-4. Run the same installer as everywhere else, still inside Ubuntu:
-   `curl -fsSL https://raw.githubusercontent.com/Kolltiech/trio/main/install.sh | sh`, then `trio setup` and `trio`.
+**Install (native).** You need Python 3.9 or newer (the `py` launcher or `python`), git, and
+[Windows Terminal](https://aka.ms/terminal) (Microsoft Store) for sessions:
 
-Keep your repos on the Linux side (`~/code`, not `/mnt/c/...`): it is much faster, and `trio my-app` looks in
-`~/code` by default. The tests run on Windows this way in CI: the whole suite inside WSL2 Ubuntu.
+```
+irm https://raw.githubusercontent.com/Kolltiech/trio/main/install.ps1 | iex
+trio setup
+trio
+```
+
+or from a checkout: `git clone https://github.com/Kolltiech/trio; cd trio; .\install.ps1`. Scripts go to
+`%USERPROFILE%\.local\bin` (set `TRIO_BIN_DIR` to change it), each command gets a small `.cmd` launcher
+(`trio.cmd`, `team.cmd`, `gask.cmd` ...), and the installer prints the one command that adds the folder to your PATH
+and leaves running it to you. It changes nothing else (no registry, no PATH edit). Running it again updates.
+
+**What works natively.** `trio setup`, `trio doctor`, `trio train`, `trio mcp` / `trio-mcp`, `trio help`, `team`, `gask`,
+`xask`, `cask`, `lask`, `trio-statusline` (the CLIs run as the `.cmd` shims npm installs), and **sessions in
+Windows Terminal**: `trio`, `trio <name>`, `trio <path>`, `trio -w` open one new window with Claude on the left, the
+other agents stacked on the right (Grok over Codex, Gemini over the local model when Codex is installed) and the TEAM
+strip along the bottom; a pane whose CLI is missing is a plain shell, and every pane stays open as a shell when its
+agent exits. `trio project` outside a session opens the picker and starts a session.
+
+**What needs WSL2.** Everything that is built on tmux says so in one sentence and exits: `trio resume`, `close`,
+`rename`, `layout`, `swap`, `save`, `live`, switching project inside a session (a new window opens instead), the live
+view in the agent panes, the automatic training window and `TRIO_ON_START`. `trio help` marks them `[WSL2 only]`.
+Status rows (context % and tokens) are supported for Gemini and Codex; for Claude Code and Grok they are not supported
+on Windows yet, because the command they would run cannot be checked there.
+
+**Honest limits.**
+- The native session layout has been checked by tests of the generated `wt` command (exact arguments, against
+  Windows Terminal's documented command-line syntax), **not on a real screen**: no Windows Terminal window could be
+  opened where this was built or in CI. If a pane lands in the wrong place on your machine, please report it.
+- The agent CLIs on Windows are `.cmd` files, and `cmd.exe` parses the command line of a `.cmd` file a second time.
+  So trio never puts your question, task, folder or project name in the arguments of one: they travel on stdin or in
+  a temp file, and the few values that must be arguments (a model name, a temp path) may only use letters, digits and
+  `. _ : / \ - ~` and spaces, otherwise trio refuses them. A folder whose path contains `;` cannot be opened in a
+  session (Windows Terminal reads it as a command separator).
+- The same applies one level up: `cmd.exe` expands `%NAME%` and splits on an unquoted `&`, `|` or `^` *before* a `.cmd`
+  launcher (ours or any) runs, so quote such arguments (`team "fix a & b"`), and a program calling `team.cmd` should run
+  `py -3 %USERPROFILE%\.local\bin\team` instead.
+- Lists of folders (`TRIO_REPOS`, `TRIO_MCP_ROOTS`) are separated by `;` on Windows, `:` elsewhere.
+- Settings and lessons live under `%USERPROFILE%\.config\trio`, `%USERPROFILE%\.local\share\trio` and `%USERPROFILE%\.team`
+  (the `XDG_*` variables still win); files written by a Windows editor (CRLF, BOM) are read fine.
+
+**Inside WSL2 instead** (what worked before native support): in an administrator PowerShell run `wsl --install -d Ubuntu`,
+open Ubuntu, `sudo apt update && sudo apt install -y tmux git python3 curl`, install the CLIs inside Ubuntu, then the Linux
+installer. Keep repos on the Linux side (`~/code`, not `/mnt/c/...`). CI runs the whole suite both ways: inside WSL2
+Ubuntu, and natively on a Windows runner.
 
 ## Commands
 
@@ -132,7 +168,7 @@ default 3000 s), the child process is killed when it runs out, and output is cap
 characters.
 
 A tool call's `cwd` must be inside the folder where `trio-mcp` was started, or inside a folder listed in
-`TRIO_REPOS` or `TRIO_MCP_ROOTS` (colon separated). Paths are compared after resolving symlinks and
+`TRIO_REPOS` or `TRIO_MCP_ROOTS` (colon separated; semicolon on Windows). Paths are compared after resolving symlinks and
 `..`; anything else is refused with an error. Without `cwd` the start folder is used. A start folder of
 `/` or your home folder is treated as too broad and refused unless `TRIO_MCP_ROOTS` names it. This stops an
 agent that talks to trio from pointing a cloud CLI at, say, `~/.ssh`.
@@ -327,7 +363,9 @@ the agents running, `Ctrl-b 1` shows the `auto` window. Mouse click and scroll w
 
 ## Uninstall
 
-Remove the scripts from your bin folder (`agents trio team gask xask cask lask trio-setup trio-train
+On Windows delete the same names with `.cmd` added (and `trio_*.py`) from `%USERPROFILE%\.local\bin` (or your `TRIO_BIN_DIR`), plus
+`%LOCALAPPDATA%\trio` (the clone made by the piped installer) and the settings folders listed below under `%USERPROFILE%`.
+Elsewhere, remove the scripts from your bin folder (`agents trio team gask xask cask lask trio-setup trio-train
 trio-mcp trio-statusline trio-layout trio-live` and the `trio_*.py` files), then `~/.config/trio`,
 `~/.local/share/trio`, `~/.local/state/trio` and `~/.team` if you want the settings, lessons and logs gone too.
 Unregister the MCP server with `claude mcp remove trio` or by deleting it from the other agent's config.

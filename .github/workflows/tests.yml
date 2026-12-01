@@ -72,22 +72,68 @@ jobs:
           python3 -m unittest discover -s tests
 
   windows-native:
-    name: windows / native (needs-WSL2 message)
+    name: windows / native / python ${{ matrix.python }}
     runs-on: windows-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        python: ["3.9", "3.13"]
     env:
-      PYTHONUTF8: "1"
+      PY_PYTHON: ${{ matrix.python }}      # the `py -3` launchers install.ps1 writes must run the version under test
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
         with:
-          python-version: "3.13"
-      - name: trio says it needs WSL2
+          python-version: ${{ matrix.python }}
+      - name: Which Python the launchers will use
+        shell: pwsh
+        run: |
+          py -3 -c "import sys; print(sys.version)"
+          python -c "import sys; print(sys.version)"
+      - name: trio says what needs tmux, and what is missing (no WSL, no tmux)
         shell: pwsh
         run: |
           python bin\agents help
           if ($LASTEXITCODE -ne 0) { throw "trio help failed" }
-          python bin\agents resume
+          foreach ($sub in 'resume', 'close', 'layout', 'live', 'swap', 'save') {
+            python bin\agents $sub 2>$null
+            if ($LASTEXITCODE -ne 1) { throw "trio $sub: expected exit code 1, got $LASTEXITCODE" }
+          }
+          # without Windows Terminal on PATH: one plain sentence, exit 1
+          $git = Split-Path (Get-Command git).Source
+          $py = Split-Path (Get-Command python).Source
+          $env:PATH = "$py;$git;C:\Windows\System32"
+          if (Get-Command wt -ErrorAction SilentlyContinue) { throw "wt should not be on this PATH" }
+          $out = python bin\agents . 2>&1
           if ($LASTEXITCODE -ne 1) { throw "expected exit code 1, got $LASTEXITCODE" }
+          if ($out -notmatch "Windows Terminal") { throw "unexpected message: $out" }
+          $out
           $global:LASTEXITCODE = 0
-      - name: Platform-neutral tests (tmux and POSIX-only tests are skipped)
-        run: python -m unittest discover -s tests -v
+      - name: install.ps1 (Windows PowerShell 5.1 and PowerShell 7), twice, then the launchers
+        shell: pwsh
+        run: |
+          foreach ($ps in 'powershell', 'pwsh') {
+            $bin = Join-Path $env:RUNNER_TEMP "trio-bin-$ps"
+            $env:TRIO_BIN_DIR = $bin
+            foreach ($i in 1, 2) {
+              & $ps -NoProfile -ExecutionPolicy Bypass -File install.ps1
+              if ($LASTEXITCODE -ne 0) { throw "install.ps1 failed under $ps (run $i)" }
+            }
+            $env:PATH = "$bin;$env:PATH"
+            trio.cmd help | Select-Object -First 3
+            if ($LASTEXITCODE -ne 0) { throw "trio.cmd help failed" }
+            team.cmd -n "x"
+            if ($LASTEXITCODE -ne 0) { throw "team.cmd -n failed" }
+            trio.cmd doctor
+            $global:LASTEXITCODE = 0
+          }
+      - name: Test suite
+        shell: pwsh
+        run: |
+          python -m unittest discover -s tests -v 2>&1 | Tee-Object -FilePath "$env:RUNNER_TEMP\unittest.log"
+          if ($LASTEXITCODE -ne 0) { throw "tests failed" }
+          Select-String -Path "$env:RUNNER_TEMP\unittest.log" -Pattern '^Ran \d+ tests' , '^OK|^FAILED'
+          $ran = [int]((Select-String -Path "$env:RUNNER_TEMP\unittest.log" -Pattern '^Ran (\d+) tests').Matches[0].Groups[1].Value)
+          $skipped = (Select-String -Path "$env:RUNNER_TEMP\unittest.log" -Pattern ' \.\.\. skipped ').Count
+          Write-Host "tests run: $($ran - $skipped), skipped: $skipped"
+          if (($ran - $skipped) -lt 120) { throw "fewer than 120 tests ran natively: $($ran - $skipped)" }

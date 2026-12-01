@@ -1,4 +1,4 @@
-#!/bin/zsh
+#!/usr/bin/env zsh
 # cask "question" [< file]  — one-shot, read-only Codex answer on stdout (no Claude quota).
 #   Use for a second opinion or an independent review from OpenAI's model family:
 #     git diff main... | cask "review this diff for bugs; rank findings HIGH/MED/LOW with file:line"

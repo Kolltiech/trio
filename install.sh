@@ -1,5 +1,6 @@
 #!/bin/sh
-# Installs trio (agents), team, gask, xask, lask, trio-setup, trio-train, trio-mcp into ~/.local/bin.
+# Installs everything in bin/ (trio, team, the gask/xask/cask/lask helpers, setup, train, MCP server,
+# layout, live view, status line) into ~/.local/bin.
 #   git clone https://github.com/Kolltiech/trio && cd trio && ./install.sh
 #   curl -fsSL https://raw.githubusercontent.com/Kolltiech/trio/main/install.sh | sh
 # Piped from curl, it clones (or updates) the repo under ${XDG_DATA_HOME:-~/.local/share}/trio/repo
@@ -46,7 +47,7 @@ main() {
     *":$BIN:"*) ;;
     *) echo "note: $BIN is not on your PATH. Add this to your shell profile:  export PATH=\"$BIN:\$PATH\"" ;;
   esac
-  for c in tmux claude grok gemini; do
+  for c in tmux zsh claude grok gemini codex; do
     command -v "$c" >/dev/null 2>&1 || echo "note: '$c' is not installed (its pane/role is skipped until it is)"
   done
   echo "next: run  trio setup"

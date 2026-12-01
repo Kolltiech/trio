@@ -2,13 +2,18 @@ import json
 import os
 import subprocess
 import sys
-import tomllib
 import unittest
 from pathlib import Path
 from helpers import IsolatedCase, BIN, FakeOllama
 
 import trio_common as tc
 import trio_status as ts
+
+try:
+    import tomllib
+except ImportError:      # Python < 3.11: the edits are still made; tests that re-parse the TOML are skipped
+    tomllib = None
+needs_toml = unittest.skipUnless(tomllib, "needs tomllib (Python 3.11+)")
 
 
 def statusline(payload, env=None, raw=None):
@@ -80,6 +85,7 @@ class StatusEditTests(IsolatedCase):
         self.assertEqual(ts.config_path("claude"), Path.home() / ".claude" / "settings.json")
         self.assertEqual(ts.config_path("codex"), Path.home() / ".codex" / "config.toml")
 
+    @needs_toml
     def test_all_four_enabled_on_empty_and_idempotent(self):
         res = ts.apply_all()
         self.assertEqual({c: s for c, (s, _) in res.items()}, dict.fromkeys(ts.CLIS, "enabled"))
@@ -96,6 +102,7 @@ class StatusEditTests(IsolatedCase):
         self.assertEqual(before, {c: self.path(c).read_text() for c in ts.CLIS})
         self.assertEqual([self.baks(c) for c in ts.CLIS], [[]] * 4)       # nothing existed to back up, nothing rewritten
 
+    @needs_toml
     def test_merge_keeps_everything_else_and_writes_backup(self):
         self.path("claude").write_text('{"theme": "dark", "permissions": {"allow": ["Bash(ls)"]}}')
         self.path("gemini").write_text('{"general": {"vimMode": true}, "ui": {"theme": "x"}}')
@@ -130,12 +137,14 @@ class StatusEditTests(IsolatedCase):
             self.assertEqual(self.path(cli).read_text(), before[cli])
             self.assertEqual(self.baks(cli), [])
 
+    @needs_toml
     def test_codex_tui_table_gets_key_inside_only_when_absent(self):
         self.path("codex").write_text('[tui]\ntheme = "dark"\n\n[other]\nx = 1\n')
         self.assertEqual(ts.status_for("codex", apply=True)[0], "enabled")
         t = tomllib.loads(self.path("codex").read_text())
         self.assertEqual((t["tui"]["theme"], t["tui"]["status_line"], t["other"]["x"]), ("dark", ts.CODEX_ITEMS, 1))
 
+    @needs_toml
     def test_inline_tui_table_is_not_guessed(self):
         self.path("codex").write_text('tui = { theme = "dark" }\n')
         before = self.path("codex").read_text()
@@ -143,6 +152,7 @@ class StatusEditTests(IsolatedCase):
         self.assertEqual(state, "left alone")
         self.assertEqual(self.path("codex").read_text(), before)
 
+    @needs_toml
     def test_unparsable_files_are_left_alone(self):
         self.path("claude").write_text("{ // comment\n}")
         self.path("grok").write_text("this = = not toml")
@@ -154,6 +164,7 @@ class StatusEditTests(IsolatedCase):
             self.assertEqual(res[cli][0], "left alone", cli)
             self.assertEqual(self.path(cli).read_text(), before[cli])
 
+    @needs_toml
     def test_broken_edit_is_rolled_back(self):
         self.path("grok").write_text('[ui]\ntheme = "dark"\n')
         original = self.path("grok").read_text()
@@ -167,6 +178,28 @@ class StatusEditTests(IsolatedCase):
         self.assertIn("restored", state[1])
         self.assertEqual(self.path("grok").read_text(), original)
 
+    def test_without_a_toml_parser_toml_configs_are_reported_but_never_edited(self):
+        # Python 3.9 / 3.10 have no tomllib: an edit could not be re-parsed or rolled back, so none is made
+        self.path("codex").write_text('model = "x"\n')
+        before = {c: (self.path(c).read_bytes() if self.path(c).exists() else None) for c in ("grok", "codex")}
+        saved, ts.tomllib = ts.tomllib, None
+        try:
+            res = ts.apply_all()
+            self.assertEqual(res["grok"][0], "left alone")
+            self.assertEqual(res["codex"][0], "left alone")
+            self.assertIn("3.11", res["codex"][1])
+            self.assertEqual(res["claude"][0], "enabled")       # JSON configs do not need it
+            self.assertEqual(res["gemini"][0], "enabled")
+            after = {c: (self.path(c).read_bytes() if self.path(c).exists() else None) for c in ("grok", "codex")}
+            self.assertEqual(before, after)
+            self.assertEqual(list(self.path("codex").parent.glob("*trio-bak*")), [])
+            # a status_line trio wrote earlier (on a newer Python) is still recognised as ours
+            items = "[" + ", ".join(json.dumps(i) for i in ts.CODEX_ITEMS) + "]"
+            self.path("codex").write_text(f"[tui]\nstatus_line = {items}\n")
+            self.assertEqual(ts.status_for("codex")[0], "on")
+        finally:
+            ts.tomllib = saved
+
     def test_not_installed_cli_is_skipped(self):
         (self.stubdir / "codex").unlink()
         self.assertEqual(ts.status_for("codex", apply=True)[0], "not installed")
@@ -176,6 +209,7 @@ class StatusEditTests(IsolatedCase):
 class StatusHardeningTests(IsolatedCase):
     stubs = ("claude", "grok", "codex", "gemini")
 
+    @needs_toml
     def test_symlinked_config_is_edited_in_place_not_replaced(self):
         real = self.tmp / "dotfiles"
         real.mkdir()
@@ -197,6 +231,7 @@ class StatusHardeningTests(IsolatedCase):
         import shlex
         self.assertEqual(len(shlex.split(cmd)), 1)
 
+    @needs_toml
     def test_crlf_toml_keeps_its_line_endings(self):
         ts.config_path("codex").write_bytes(b'model = "x"\r\n[tui]\r\ntheme = "d"\r\n')
         self.assertEqual(ts.status_for("codex", apply=True)[0], "enabled")
@@ -204,6 +239,7 @@ class StatusHardeningTests(IsolatedCase):
         self.assertNotIn(b"\n", raw.replace(b"\r\n", b""))
         self.assertEqual(tomllib.loads(raw.decode())["tui"]["status_line"], ts.CODEX_ITEMS)
 
+    @needs_toml
     def test_failed_toml_edit_leaves_no_stray_backup(self):
         ts.config_path("grok").write_text("ui = { theme = 'x' }\n")
         for _ in range(3):
@@ -222,6 +258,7 @@ class StatusHardeningTests(IsolatedCase):
 class SetupStatusTests(IsolatedCase):
     stubs = ("claude", "grok", "codex", "gemini")
 
+    @needs_toml
     def test_setup_yes_enables_and_doctor_reports(self):
         r = self.run_script("trio-setup", "--yes", stdin="")
         self.assertEqual(r.returncode, 0, r.stderr)

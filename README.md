@@ -56,7 +56,7 @@ you can ask for it from inside an agent. It never replaces a command file you al
 
 | Command | What it does |
 |---|---|
-| `trio [-w] [--fresh] [dir or name]` | Opens (or re-attaches to) a tmux session with Claude, Grok, Gemini, Codex (only when `codex` is installed), a local-model pane and a command strip. A pane whose CLI is missing is a plain shell. With Codex the right half is two columns (Grok over Codex, Gemini over the local model); without it the layout is Claude | Grok / Gemini / local. Bare `trio` uses the repo you are in, else the one you used last. `trio name` finds a folder by name under `TRIO_REPOS`. `-w` gives Grok, Gemini and Codex (`codex --worktree`) their own git worktrees so two agents never edit one checkout. |
+| `trio [-w] [--fresh] [--new] [dir or name]` | Opens a tmux session with Claude, Grok, Gemini, Codex (only when `codex` is installed), a local-model pane and a command strip. A pane whose CLI is missing is a plain shell. With Codex the right half is two columns (Grok over Codex, Gemini over the local model); without it the layout is Claude | Grok / Gemini / local. Bare `trio` always starts a new session where you are. `trio name` finds a folder by name under `TRIO_REPOS` and re-joins its session if one is running; `--new` opens a second session beside it and `--fresh` replaces it. `-w` gives Grok, Gemini and Codex (`codex --worktree`) their own git worktrees so two agents never edit one checkout. |
 | `trio setup [--yes] [--train] [--no-status]` | Detects your CLIs and local models, asks up to four questions (name, local model, background training, status rows), shows the change, writes the config, and prints the MCP add-commands. `--yes` takes every default but never turns on background training; `--train` is the explicit opt-in for that. With no terminal and no `--yes` it changes only the trio config, not your agents' settings. |
 | `trio doctor` | Same detection, changes nothing. Exit 0 when at least one cloud CLI and tmux are usable. |
 | `team "task"` | A router picks the kind of task, a lead and a reviewer. The lead works headlessly, a reviewer from another model family checks it, the lead revises once. `team -n "task"` shows the routing only. |
@@ -209,6 +209,8 @@ The agents keep running while panes move.
 each installed agent's status row. For each CLI it finds it merges one setting into that CLI's own
 config, after writing a timestamped backup (`<file>.trio-bak-<time>`) beside it, and never overrides a
 status line you already set (it says "already set, left alone"). Running it again changes nothing.
+The Grok and Codex files are TOML, which Python can only check from 3.11 on: with Python 3.9 or 3.10
+trio leaves those two files alone and says so.
 
 | CLI | File | What is added |
 |---|---|---|
@@ -249,6 +251,11 @@ as data and never executed. **An environment variable of the same name always wi
 | `TRIO_MCP_TIMEOUT`, `TRIO_MCP_TEAM_TIMEOUT` | `600`, `3000` | MCP tool timeouts in seconds |
 | `TEAM_CODEX_MODEL` | CLI default | Model for Codex steps |
 | `GASK_MODEL`, `XASK_MODEL`, `CASK_MODEL` | CLI default | Model for `gask` / `xask` / `cask` |
+| `TEAM_HOME` | `~/.team` | Where `team` keeps its run logs |
+| `TRIO_TEACHER_TIMEOUT` | `600` | Seconds one teacher call may take |
+| `TRIO_MCP_TEAM_PLAN_TIMEOUT` | `300` | Seconds `team_plan` may take over MCP |
+
+The installer reads `TRIO_BIN_DIR` (or `PREFIX`), `TRIO_REPO_URL` and `TRIO_REPO_REF` (a commit or tag to pin).
 
 ## Safety
 
@@ -260,9 +267,9 @@ as data and never executed. **An environment variable of the same name always wi
 - Read-only steps run in each CLI's plan mode (Codex: `-s read-only`). Codex builds use `-s workspace-write` inside the worktree, never full access. Build steps run in the CLI's `auto` permission mode,
   so the agent can edit files and run commands inside the worktree: read `bin/team` before trusting
   it with a repo you care about.
-- Prompts travel by stdin or a 0600 temp file, never on the command line.
-- Grok, Gemini and Claude are cloud services. Do not send secrets, credentials, health data or
-  customer data through `team`, `gask`, `xask`, `trio train` or the MCP tools.
+- `team`, `trio train` and the MCP tools send prompts by stdin or a 0600 temp file, never on the command line. The question you type after `gask` or `xask` is passed to that CLI as an argument (piped input is not), so other users on a shared machine could see it in the process list.
+- Grok, Gemini, Codex and Claude are cloud services. Do not send secrets, credentials, health data or
+  customer data through `team`, `gask`, `xask`, `cask`, `trio train` or the MCP tools.
 
 ## Keys inside trio (tmux defaults)
 
@@ -272,9 +279,14 @@ the agents running, `Ctrl-b 1` shows the `auto` window. Mouse click and scroll w
 ## Uninstall
 
 Remove the scripts from your bin folder (`agents trio team gask xask cask lask trio-setup trio-train
-trio-mcp trio-statusline` and the `trio_*.py` files), then `~/.config/trio`, `~/.local/share/trio` and `~/.team` if you
-want the settings, lessons and logs gone too. Unregister the MCP server with `claude mcp remove trio`
-or by deleting it from the other agent's config.
+trio-mcp trio-statusline trio-layout trio-live` and the `trio_*.py` files), then `~/.config/trio`,
+`~/.local/share/trio`, `~/.local/state/trio` and `~/.team` if you want the settings, lessons and logs gone too.
+Unregister the MCP server with `claude mcp remove trio` or by deleting it from the other agent's config.
+
+Two things trio added outside its own folders, if you used them: the status row in each agent's config
+(restore the `<file>.trio-bak-<time>` backup beside it, or delete the `statusLine` / `status_line` /
+`ui.footer.items` entry), and the `/trio` command files `~/.claude/commands/trio.md`,
+`~/.gemini/commands/trio.toml` and `~/.codex/prompts/trio.md`.
 
 ## Status
 

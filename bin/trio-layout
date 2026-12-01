@@ -23,10 +23,14 @@ import os
 import shlex
 import subprocess
 import sys
+import time
 
 AGENTS = ("claude", "grok", "codex", "gemini", "local")
 TEAM_ROWS = 9
 WINDOW = "agents"
+
+
+QUIET_SECONDS = 1.5   # after a layout command, how long auto-save ignores the resize reports it caused
 
 
 def tmux(*args, check=False):
@@ -352,6 +356,10 @@ def apply(session, spec=None, quiet=False):
             tmux("select-pane", "-t", active)
         tmux("set-option", "-t", f"={session}:", "@trio_win", f"{win['width']}x{win['height']}")
     finally:
+        # tmux reports every pane this moved to the auto-save hook, and those background saves start late
+        # (after this returns, even after the next command). They are echoes of a command, not someone
+        # dragging a border, so auto-save stays quiet for a moment.
+        tmux("set-option", "-t", f"={session}:", "@trio_quiet", f"{time.time() + QUIET_SECONDS:.2f}")
         tmux("set-option", "-t", f"={session}:", "@trio_busy", "0")
     return 0
 
@@ -359,6 +367,12 @@ def apply(session, spec=None, quiet=False):
 def save(session, quiet=False, auto=False):
     if auto and tmux("show-options", "-qv", "-t", f"={session}:", "@trio_busy") == "1":
         return 0
+    if auto:
+        try:
+            if time.time() < float(tmux("show-options", "-qv", "-t", f"={session}:", "@trio_quiet") or 0):
+                return 0
+        except ValueError:
+            pass
     win = window_info(session)
     panes = read_panes(session)
     if not win or not panes or win["zoomed"]:

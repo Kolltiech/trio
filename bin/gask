@@ -1,4 +1,4 @@
-#!/bin/zsh
+#!/usr/bin/env zsh
 # gask "question" [< file]  — one-shot, read-only Gemini answer on stdout (no Claude quota).
 #   Use for bulky reads where only the conclusion matters and you do not want it in your main agent's context:
 #     gask "which tests failed and why" < build.log

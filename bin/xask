@@ -1,4 +1,4 @@
-#!/bin/zsh
+#!/usr/bin/env zsh
 # xask "question" [< file]  — one-shot, read-only Grok answer on stdout (no Claude quota).
 #   Use for a second opinion or an independent review from a different model family:
 #     git diff main... | xask "review this diff for bugs; rank findings HIGH/MED/LOW with file:line"
@@ -38,7 +38,7 @@ run_grok() {
 }
 if [[ ! -t 0 ]]; then
   # piped input can exceed the argv limit, so hand the whole prompt over as a file
-  tmp="$(mktemp -t xask)" || exit 1
+  tmp="$(mktemp "${TMPDIR:-/tmp}/xask.XXXXXX")" || exit 1
   trap 'rm -f "$tmp"' EXIT
   { print -r -- "$prompt"; print; cat; } > "$tmp"
   run_grok "${args[@]}" --prompt-file "$tmp"

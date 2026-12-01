@@ -14,7 +14,7 @@ BIN = Path(__file__).resolve().parent.parent / "bin"
 class LiveViewTests(unittest.TestCase):
     def setUp(self):
         self.tmp = Path(tempfile.mkdtemp(prefix="trio-live-"))
-        self.sock = f"trio-live-test-{os.getpid()}"
+        self.sock = f"trio-live-test-{os.getpid()}-{self.tmp.name[-6:]}"   # one server per test
         self.tmux_cmd = ["tmux", "-L", self.sock, "-f", "/dev/null"]
         stubs = self.tmp / "stubs"
         stubs.mkdir()

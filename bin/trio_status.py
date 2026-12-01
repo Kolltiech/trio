@@ -17,7 +17,7 @@ import trio_common as tc
 
 try:
     import tomllib
-except ImportError:          # Python < 3.11: edits are still made, just not re-parsed afterwards
+except ImportError:          # Python < 3.11: no TOML parser, so TOML configs (grok, codex) are reported but never edited
     tomllib = None
 
 CODEX_ITEMS = ["model-with-reasoning", "context-used", "used-tokens", "five-hour-limit", "weekly-limit",
@@ -132,18 +132,18 @@ def _toml_edit(path, apply, find_existing, make_new):
         return state
     if not apply:
         return "off", ""
+    if tomllib is None:      # an edit that cannot be re-parsed cannot be checked or rolled back: do not make it
+        return "left alone", "needs Python 3.11+ to edit this file safely"
     new_text, check = make_new(parsed, text)
     if new_text is None:
         return "left alone", "could not edit safely (unusual layout)"
     bak = backup(path)
     path.parent.mkdir(parents=True, exist_ok=True)
     path.write_bytes((new_text.replace("\n", "\r\n") if crlf else new_text).encode())
-    ok = True
-    if tomllib is not None:
-        try:
-            ok = check(_parse_toml(new_text))
-        except Exception:
-            ok = False
+    try:
+        ok = check(_parse_toml(new_text))
+    except Exception:
+        ok = False
     if not ok:
         if bak:
             shutil.copy2(bak, path)
@@ -177,7 +177,7 @@ def _codex(path, cmd, apply):
         if isinstance(tui, dict) and "status_line" in tui:
             return ("on", "trio items") if tui["status_line"] == CODEX_ITEMS else ("left alone", "already set, left alone")
         if tomllib is None and re.search(r"^\s*status_line\s*=", text, re.M):
-            return "left alone", "already set, left alone"
+            return ("on", "trio items") if f"status_line = {items}" in text else ("left alone", "already set, left alone")
         return None
 
     def make(parsed, text):

@@ -95,7 +95,7 @@ class LiveTmuxTests(unittest.TestCase):
 
     def setUp(self):
         self.tmp = Path(tempfile.mkdtemp(prefix="trio-layout-"))
-        self.sock = f"trio-test-{os.getpid()}"
+        self.sock = f"trio-test-{os.getpid()}-{self.tmp.name[-6:]}"   # one server per test: an old tmux can still be shutting down
         self.tmux_cmd = ["tmux", "-L", self.sock, "-f", "/dev/null"]
         self.env = dict(os.environ, TRIO_TMUX=" ".join(self.tmux_cmd), XDG_CONFIG_HOME=str(self.tmp / "cfg"))
         self.env.pop("TMUX", None)
@@ -175,6 +175,7 @@ class LiveTmuxTests(unittest.TestCase):
     def test_resize_hook_saves_a_dragged_border(self):
         self.assertEqual(self.run_layout("apply").returncode, 0)        # installs the hooks
         team_id = self.t("list-panes", "-t", "=s:agents", "-f", "#{==:#{@role},team}", "-F", "#{pane_id}")
+        time.sleep(1.7)                                                 # a person drags a moment after the command, not within it
         self.t("resize-pane", "-t", team_id, "-y", "12")
         path = self.tmp / "cfg" / "trio" / "layout"
         for _ in range(40):
@@ -196,6 +197,19 @@ class LiveTmuxTests(unittest.TestCase):
             time.sleep(0.5)
             self.assertEqual(self.panes()["team"][3], 9, f"strip not put back at {size}")
             self.assertFalse(path.exists(), f"a terminal resize to {size} was saved as an arrangement")
+
+    def test_auto_save_ignores_the_echo_of_a_command(self):
+        # a layout command moves panes, tmux reports that to the auto-save hook, and those background saves
+        # used to land late: after `trio layout reset` they re-created the file reset had just removed
+        f = self.tmp / "cfg" / "trio" / "layout"
+        self.assertEqual(self.run_layout("apply", "-q").returncode, 0)
+        first = self.t("list-panes", "-t", "=s:agents", "-F", "#{pane_id}").splitlines()[0]
+        self.t("resize-pane", "-t", first, "-x", "30")
+        self.assertEqual(self.run_layout("save", "--auto", "-q").returncode, 0)
+        self.assertFalse(f.exists())                          # still inside the quiet moment
+        self.t("set-option", "-t", "=s:", "@trio_quiet", "0")  # ...and once it has passed, a moved border is saved
+        self.assertEqual(self.run_layout("save", "--auto", "-q").returncode, 0)
+        self.assertTrue(f.exists())
 
     def test_team_strip_height_command(self):
         self.t("resize-window", "-t", "s", "-x", "200", "-y", "50")

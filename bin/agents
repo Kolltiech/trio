@@ -1,4 +1,4 @@
-#!/bin/zsh
+#!/usr/bin/env zsh
 # trio [-w] [--fresh] [--new] [dir|name]   (long name: agents)
 # trio help                          the cheat sheet (also: /trio inside an agent)
 # trio setup | doctor | train | mcp   one-time setup, health check, local-model training, MCP server
@@ -465,7 +465,7 @@ while [[ "$1" == -* ]]; do
     -w) worktree=1 ;;
     --fresh) fresh=1 ;;
     -n|--new) another=1 ;;
-    -h|--help) trio_help; echo; echo "Options and settings in full:"; sed -n '2,37p' "$0" | sed 's/^# \{0,1\}//'; exit 0 ;;
+    -h|--help) trio_help; echo; echo "Options and settings in full:"; sed -n '2,38p' "$0" | sed 's/^# \{0,1\}//'; exit 0 ;;
     *) echo "trio: unknown option $1" >&2; exit 2 ;;
   esac
   shift

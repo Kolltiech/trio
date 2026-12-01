@@ -174,6 +174,10 @@ def script_help(path, first=2, last=6):
     """Print the comment block at the top of a script (lines first..last) without the leading '# '."""
     with open(path, encoding="utf-8") as f:
         lines = f.read().split("\n")[first - 1:last]
+    try:
+        sys.stdout.reconfigure(errors="replace")
+    except (AttributeError, ValueError):
+        pass
     print("\n".join(re.sub(r"^# ?", "", l) for l in lines))
 
 

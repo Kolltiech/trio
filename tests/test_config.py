@@ -56,6 +56,7 @@ class ConfigTests(IsolatedCase):
 
 
 class SyntaxTests(unittest.TestCase):
+    @unittest.skipIf(os.name == "nt", "install.sh is a POSIX shell script")
     def test_shell_syntax(self):
         for cmd in (["sh", "-n", str(ROOT / "install.sh")], ["/bin/bash", "-n", str(ROOT / "install.sh")]):
             self.assertEqual(subprocess.run(cmd, capture_output=True).returncode, 0, cmd)

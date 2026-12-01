@@ -1,0 +1,2 @@
+# scripts must keep LF endings on every platform (a CRLF after the #! line breaks them under WSL)
+* text=auto eol=lf

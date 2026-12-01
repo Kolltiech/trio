@@ -150,6 +150,7 @@ class FakeOllama:
         self.server.server_close()
 
 
+@unittest.skipIf(os.name == "nt", "POSIX only: stub CLIs are #! scripts and the tests need a POSIX shell and tmux (native Windows is covered by test_windows.py)")
 class IsolatedCase(unittest.TestCase):
     """Fresh XDG dirs, a PATH holding only stub CLIs (+ system tools), no inherited trio settings."""
     stubs = ("claude", "grok", "gemini")

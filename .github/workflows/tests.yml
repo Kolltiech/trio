@@ -1,0 +1,85 @@
+name: tests
+
+on:
+  push:
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  unix:
+    name: ${{ matrix.os }} / python ${{ matrix.python }}
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-latest]
+        python: ["3.9", "3.13"]
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: ${{ matrix.python }}
+      - name: Install tmux (Ubuntu)
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y tmux
+          # trio no longer needs zsh: prove it by removing it from the runner
+          sudo apt-get purge -y zsh || true
+          if command -v zsh >/dev/null 2>&1; then echo "zsh is still installed"; exit 1; fi
+      - name: Install tmux (macOS)
+        if: runner.os == 'macOS'
+        run: brew install tmux
+      - name: No script needs zsh
+        run: |
+          if grep -rlE '^#!.*zsh' bin; then echo "a script still needs zsh"; exit 1; fi
+          tmux -V
+          python --version
+      - name: Test suite
+        run: python -m unittest discover -s tests
+
+  windows-wsl:
+    name: windows / WSL2 Ubuntu
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: Vampire/setup-wsl@4c48163d9f981914dd8caa0fc335fe19cca5bff4 # v7.2.0
+        with:
+          distribution: Ubuntu-24.04
+          additional-packages: tmux git python3
+      - name: Copy the repo into the Linux file system
+        shell: wsl-bash {0}
+        run: |
+          rm -rf ~/trio && mkdir ~/trio
+          cp -a . ~/trio/
+          if command -v zsh >/dev/null 2>&1; then echo "note: zsh is installed in this WSL image"; fi
+      - name: Test suite inside WSL2
+        shell: wsl-bash {0}
+        run: |
+          cd ~/trio
+          uname -a
+          tmux -V
+          python3 --version
+          python3 -m unittest discover -s tests
+
+  windows-native:
+    name: windows / native (needs-WSL2 message)
+    runs-on: windows-latest
+    env:
+      PYTHONUTF8: "1"
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: "3.13"
+      - name: trio says it needs WSL2
+        shell: pwsh
+        run: |
+          python bin\agents help
+          if ($LASTEXITCODE -ne 0) { throw "trio help failed" }
+          python bin\agents resume
+          if ($LASTEXITCODE -ne 1) { throw "expected exit code 1, got $LASTEXITCODE" }
+      - name: Platform-neutral tests (tmux and POSIX-only tests are skipped)
+        run: python -m unittest discover -s tests -v

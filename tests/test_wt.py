@@ -16,7 +16,7 @@ import unittest
 from pathlib import Path
 from unittest import mock
 
-from helpers import IsolatedCase, BIN, make_wt_stub
+from helpers import IsolatedCase, BIN, make_wt_stub, make_stub
 
 import trio_common as tc
 import trio_wt
@@ -189,6 +189,13 @@ class SessionTests(WtCase):
         self.assertEqual(self.pane(cmds, "CODEX \u00b7 builder / independent reviewer")[-3:], ["cmd", "/k", "codex"])
         self.assertEqual(self.pane(cmds, "GROK \u00b7 builder / independent reviewer")[-3:], ["cmd", "/k", "grok"])
         self.assertEqual(cmds[0][-5:], ["cmd", "/k", "claude", "-n", "proj"])       # the stub claude has --name
+
+    def test_the_team_strip_runs_trio_welcome_when_trio_is_installed(self):
+        make_stub(self.stubdir, "trio")                  # a `trio` on PATH (a launcher or a link)
+        self.repo("proj")
+        self.assertEqual(self.trio("proj")[0], 0)
+        team = self.pane(self.one_call(), "trio \u00b7 proj")
+        self.assertEqual(team[-4:], ["cmd", "/k", "trio", "welcome"])
 
     def test_without_codex_the_classic_stack(self):
         for f in list(self.stubdir.glob("codex*")):

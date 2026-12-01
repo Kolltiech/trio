@@ -422,7 +422,7 @@ def run_tee(cmd, stdin_data=None, stdout_files=None, stderr_files=None):
     argv = launch_argv([exe] + list(cmd[1:]))
     p = subprocess.Popen(argv, stdin=None if stdin_data is None else subprocess.PIPE,
                          stdout=subprocess.DEVNULL if stdout_files is None else subprocess.PIPE,
-                         stderr=subprocess.PIPE, **_new_group_kwargs())
+                         stderr=subprocess.PIPE, **({"creationflags": getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0)} if is_windows() else {}))
 
     def pump(stream, files):
         while True:
@@ -1079,13 +1079,22 @@ def read_piped(notice=None):
 INSTALL_HINTS = {
     "claude": "npm install -g @anthropic-ai/claude-code",
     "gemini": "npm install -g @google/gemini-cli",
-    "codex": "npm i -g @openai/codex  (or: brew install --cask codex), then log in",
+    "codex": "brew install --cask codex  (or: npm i -g @openai/codex), then log in",
     "grok": "install xAI's Grok Build CLI (see x.ai), then log in",
     "ollama": "install from https://ollama.com, then `ollama pull <model>`",
     "tmux": "brew install tmux  (or: apt install tmux)",
     "wt": "install Windows Terminal from the Microsoft Store (or run trio inside WSL2 with tmux)",
     "git": "install from https://git-scm.com",
 }
+
+
+def install_hint(name):
+    """How to install a tool; on Windows npm comes first (there is no brew)."""
+    if is_windows() and name == "codex":
+        return "npm i -g @openai/codex, then log in"
+    if is_windows() and name == "claude":
+        return "npm install -g @anthropic-ai/claude-code"
+    return INSTALL_HINTS[name]
 
 
 def detect():

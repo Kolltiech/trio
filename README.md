@@ -112,6 +112,10 @@ on Windows yet, because the command they would run cannot be checked there.
 - The same applies one level up: `cmd.exe` expands `%NAME%` and splits on an unquoted `&`, `|` or `^` *before* a `.cmd`
   launcher (ours or any) runs, so quote such arguments (`team "fix a & b"`), and a program calling `team.cmd` should run
   `py -3 %USERPROFILE%\.local\bin\team` instead.
+- A Windows user name with letters outside A-Z (for example `C:\Users\Zoë`) makes the temp folder unusable for the
+  few values that must be arguments of a `.cmd` program, so `xask`, `cask` and a Grok or Codex lead in `team` refuse with a
+  plain message; set `TEMP` to a plain folder such as `C:\Temp` to avoid it.
+- `install.ps1` takes `TRIO_PYTHON` (a full path, or plain words such as `py -3.12`) to choose the Python the launchers run.
 - Lists of folders (`TRIO_REPOS`, `TRIO_MCP_ROOTS`) are separated by `;` on Windows, `:` elsewhere.
 - Settings and lessons live under `%USERPROFILE%\.config\trio`, `%USERPROFILE%\.local\share\trio` and `%USERPROFILE%\.team`
   (the `XDG_*` variables still win); files written by a Windows editor (CRLF, BOM) are read fine.

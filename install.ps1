@@ -93,7 +93,9 @@ function Install-Trio {
     foreach ($p in ($env:PATH -split ';')) {
         if ($p -and ($p.TrimEnd('\') -ieq $bin.TrimEnd('\'))) { $onPath = $true }
     }
-    if (-not $onPath) {
+    if ($onPath) {
+        Write-Host "$bin is on your PATH."
+    } else {
         Write-Host "note: $bin is not on your PATH. To add it for your user, run:"
         Write-Host "  [Environment]::SetEnvironmentVariable('Path', '$bin;' + [Environment]::GetEnvironmentVariable('Path', 'User'), 'User')"
         Write-Host "then open a new terminal."

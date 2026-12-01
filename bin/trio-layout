@@ -402,6 +402,10 @@ def save(session, quiet=False, auto=False):
 
 
 def main(argv):
+    if os.name == "nt" and not (argv and argv[0] in ("-h", "--help")):
+        import trio_common
+        raise trio_common.UserError("needs tmux, which Windows does not have; it works inside WSL2 "
+                                    "(see the Windows section of the README: https://github.com/Kolltiech/trio#windows)")
     quiet = auto = False
     session = ""
     args = []

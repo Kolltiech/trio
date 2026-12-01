@@ -78,19 +78,16 @@ jobs:
       fail-fast: false
       matrix:
         python: ["3.9", "3.13"]
-    env:
-      PY_PYTHON: ${{ matrix.python }}      # the `py -3` launchers install.ps1 writes must run the version under test
-      PYTHON_MANAGER_DEFAULT: ${{ matrix.python }}   # same for the newer Python install manager that ships a py.exe
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
         with:
           python-version: ${{ matrix.python }}
-      - name: Which Python the launchers will use
+      - name: Which Python is under test (the runner's `py -3` is its newest one, so the installer is told which to use)
         shell: pwsh
         run: |
-          py -3 -c "import sys; print(sys.version)"
-          python -c "import sys; print(sys.version)"
+          py -3 -c "import sys; print('py -3 ->', sys.version)"
+          python -c "import sys; print('python ->', sys.version)"
       - name: trio says what needs tmux, and what is missing (no WSL, no tmux)
         shell: pwsh
         run: |
@@ -113,6 +110,7 @@ jobs:
       - name: install.ps1 (Windows PowerShell 5.1 and PowerShell 7), twice, then the launchers
         shell: pwsh
         run: |
+          $env:TRIO_PYTHON = (Get-Command python).Source
           foreach ($ps in 'powershell', 'pwsh') {
             $bin = Join-Path $env:RUNNER_TEMP "trio-bin-$ps"
             $env:TRIO_BIN_DIR = $bin
@@ -121,7 +119,7 @@ jobs:
               if ($LASTEXITCODE -ne 0) { throw "install.ps1 failed under $ps (run $i)" }
             }
             $env:PATH = "$bin;$env:PATH"
-            trio.cmd help | Select-Object -First 3
+            trio.cmd help
             if ($LASTEXITCODE -ne 0) { throw "trio.cmd help failed" }
             team.cmd -n "x"
             if ($LASTEXITCODE -ne 0) { throw "team.cmd -n failed" }

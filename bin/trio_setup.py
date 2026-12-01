@@ -37,12 +37,12 @@ def report(d, out=sys.stdout):
     t, models = d["tools"], d["models"]
     ok_cloud = [c for c in tc.CLOUD_CLIS if t[c]]
     for c in tc.CLOUD_CLIS:
-        print(f"  {'ok     ' if t[c] else 'missing'}  {c:<7} {t[c] or tc.INSTALL_HINTS[c]}", file=out)
+        print(f"  {'ok     ' if t[c] else 'missing'}  {c:<7} {t[c] or tc.install_hint(c)}", file=out)
     if tc.is_windows():
-        print(f"  {'ok     ' if t['wt'] else 'missing'}  wt      {t['wt'] or tc.INSTALL_HINTS['wt']}", file=out)
+        print(f"  {'ok     ' if t['wt'] else 'missing'}  wt      {t['wt'] or tc.install_hint('wt')}", file=out)
     else:
-        print(f"  {'ok     ' if t['tmux'] else 'missing'}  tmux    {t['tmux'] or tc.INSTALL_HINTS['tmux']}", file=out)
-    print(f"  {'ok     ' if t['git'] else 'missing'}  git     {t['git'] or tc.INSTALL_HINTS['git']}", file=out)
+        print(f"  {'ok     ' if t['tmux'] else 'missing'}  tmux    {t['tmux'] or tc.install_hint('tmux')}", file=out)
+    print(f"  {'ok     ' if t['git'] else 'missing'}  git     {t['git'] or tc.install_hint('git')}", file=out)
     tt = existing_train_value()
     if tt not in (None, "0", "1"):
         print(f"  warning: TRIO_TRAIN={tt} in the config is ignored; use 1 (agree) or 0", file=out)
@@ -51,7 +51,7 @@ def report(d, out=sys.stdout):
             label = {"on": "on", "off": "off", "left alone": "own setting"}.get(state, state)
             print(f"  status row  {cli:<7} {label}{' (' + detail + ')' if detail else ''}", file=out)
     if models is None:
-        why = "ollama is installed but not answering (start it)" if t["ollama"] else tc.INSTALL_HINTS["ollama"]
+        why = "ollama is installed but not answering (start it)" if t["ollama"] else tc.install_hint("ollama")
         print(f"  optional local model: none reachable at {tc.local_url()}; {why}", file=out)
     else:
         print(f"  ok       local model endpoint {tc.local_url()}: {', '.join(models) or '(no models pulled)'}", file=out)

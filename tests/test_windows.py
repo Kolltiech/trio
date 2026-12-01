@@ -204,6 +204,29 @@ class ProcessTests(unittest.TestCase):
             os.close(fd)
 
 
+class EntryPointTests(IsolatedCase):
+    """Every command, started with no input at all (stdin from NUL), ends without a traceback; the tmux-only helper
+    scripts say so in one line on Windows."""
+    ENTRY = (("agents", ["welcome"]), ("agents", ["help"]), ("gask", ["q"]), ("xask", ["q"]), ("cask", ["q"]),
+             ("lask", ["q"]), ("team", ["-n", "--kind", "answer", "--lead", "gemini", "--", "hi"]),
+             ("trio-mcp", []), ("trio-train", ["--auto-check"]), ("trio-setup", ["--check"]),
+             ("trio-statusline", []), ("trio-layout", []), ("trio-live", ["reset"]))
+
+    def test_no_traceback_from_any_entry_point(self):
+        for script, args in self.ENTRY:
+            r = subprocess.run([sys.executable, str(BIN / script), *args], capture_output=True, encoding="utf-8",
+                               errors="replace", stdin=subprocess.DEVNULL, env=dict(os.environ), timeout=120)
+            self.assertNotIn("Traceback", r.stderr, (script, r.stderr))
+            self.assertNotIn("Traceback", r.stdout, (script, r.stdout))
+            if script == "trio-statusline":
+                self.assertEqual((r.returncode, r.stderr), (0, ""))
+            if WIN and script in ("trio-layout", "trio-live"):
+                self.assertEqual(r.returncode, 1, script)
+                self.assertEqual(len(r.stderr.strip().splitlines()), 1, r.stderr)
+                self.assertIn("needs tmux", r.stderr)
+                self.assertIn("WSL2", r.stderr)
+
+
 class PathsAndFilesTests(IsolatedCase):
     def test_default_locations_follow_the_home_folder(self):
         for k in ("XDG_CONFIG_HOME", "XDG_DATA_HOME"):

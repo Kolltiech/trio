@@ -36,6 +36,9 @@ if dump:
     with open(dump + "." + name, "wb") as fh:
         fh.write(raw)
 log = os.environ.get("STUB_LOG")
+if os.environ.get("STUB_CWD_LOG"):
+    with open(os.environ["STUB_CWD_LOG"], "a", encoding="utf-8", newline="\\n") as fh:
+        fh.write(name + " " + os.getcwd() + "\\n")
 if log:
     with open(log, "a", encoding="utf-8", newline="\\n") as fh:
         fh.write(name + " " + " ".join(argv) + "\\n")

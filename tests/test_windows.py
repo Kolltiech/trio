@@ -23,6 +23,7 @@ import trio_status
 import trio_train
 
 WIN = os.name == "nt"
+REAL_NODE = shutil.which("node")          # looked up now, before the tests narrow PATH
 only_windows = unittest.skipUnless(WIN, "needs native Windows (cmd.exe, taskkill, PowerShell)")
 
 HOSTILE = [
@@ -929,7 +930,7 @@ class PlantedProgramTests(IsolatedCase):
         project folder first. Every pane line must make that impossible by itself (the variable is NOT in the
         parent environment here)."""
         from helpers import make_wt_stub
-        node = shutil.which("node")
+        node = REAL_NODE
         if not node or make_wt_stub(self.stubdir) is None:
             self.skipTest("needs node and a stub wt.exe")
         npm = self.tmp / "npmbin"

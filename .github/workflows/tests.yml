@@ -119,11 +119,11 @@ jobs:
               if ($LASTEXITCODE -ne 0) { throw "install.ps1 failed under $ps (run $i)" }
             }
             $env:PATH = "$bin;$env:PATH"
-            trio.cmd help
-            if ($LASTEXITCODE -ne 0) { throw "trio.cmd help failed" }
-            team.cmd -n "x"
-            if ($LASTEXITCODE -ne 0) { throw "team.cmd -n failed" }
-            trio.cmd doctor
+            trio help
+            if ($LASTEXITCODE -ne 0) { throw "trio help failed" }
+            team -n "x"
+            if ($LASTEXITCODE -ne 0) { throw "team -n failed" }
+            trio doctor
             $global:LASTEXITCODE = 0
           }
       - name: Test suite

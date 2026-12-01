@@ -85,9 +85,15 @@ QUIET = False
 T0 = time.time()
 
 
+def _ansi():
+    """Escape codes for dim text, unless this is Windows outside Windows Terminal (the old console shows them raw)."""
+    return not (os.name == "nt" and not os.environ.get("WT_SESSION"))
+
+
 def say(msg):
     if not QUIET:
-        print(f"\033[2m[{int(time.time() - T0):>4}s]\033[0m {msg}", file=sys.stderr, flush=True)
+        dim, off = ("\033[2m", "\033[0m") if _ansi() else ("", "")
+        print(f"{dim}[{int(time.time() - T0):>4}s]{off} {msg}", file=sys.stderr, flush=True)
 
 
 class Ticker:
@@ -127,6 +133,20 @@ def available(agent):
 
 
 def _run(cmd, cwd, stdin, timeout, label):
+    if trio_common is not None and trio_common.is_windows():
+        # own process group, the whole child tree stopped on timeout, UTF-8 bytes, and the check that keeps
+        # text out of the arguments of a .cmd program (see trio_common.check_batch_args)
+        with Ticker(label):
+            try:
+                out, err, rc = trio_common.run_command(cmd, stdin, str(cwd), timeout)
+            except trio_common.UserError as e:
+                return "", str(e)
+        if rc is None:
+            return "", err
+        out = out.strip()
+        if rc != 0 and not out:
+            return "", err.strip()[-600:] or f"exit {rc}"
+        return out, ""
     with Ticker(label):
         try:
             r = subprocess.run(cmd, cwd=str(cwd), input=stdin, capture_output=True, text=True, timeout=timeout)
@@ -136,6 +156,13 @@ def _run(cmd, cwd, stdin, timeout, label):
     if r.returncode != 0 and not out:
         return "", (r.stderr or "").strip()[-600:] or f"exit {r.returncode}"
     return out, ""
+
+
+def _chmod600(path):
+    try:
+        os.chmod(path, 0o600)
+    except (OSError, NotImplementedError):
+        pass
 
 
 def run_agent(agent, prompt, cwd, edit=False, label=""):
@@ -160,9 +187,9 @@ def _run_agent(agent, prompt, cwd, edit=False, label=""):
         return _run(cmd, cwd, prompt, timeout, label)
     if agent == "grok":
         fd, tmp = tempfile.mkstemp(prefix="team_", suffix=".txt")
-        with os.fdopen(fd, "w") as fh:
+        with os.fdopen(fd, "w", encoding="utf-8", newline="\n") as fh:
             fh.write(prompt)
-        os.chmod(tmp, 0o600)
+        _chmod600(tmp)
         try:
             cmd = ["grok", "--permission-mode", "auto" if edit else "plan", "--output-format", "plain",
                    "--prompt-file", tmp]
@@ -173,13 +200,16 @@ def _run_agent(agent, prompt, cwd, edit=False, label=""):
         # prompt on stdin; the answer is the -o file (stdout carries a token footer). Never danger-full-access.
         fd, tmp = tempfile.mkstemp(prefix="team_codex_", suffix=".txt")
         os.close(fd)
-        os.chmod(tmp, 0o600)
+        _chmod600(tmp)
         try:
             cmd = ["codex", "exec", "-s", "workspace-write" if edit else "read-only", "--skip-git-repo-check",
-                   "--ephemeral", "-C", str(cwd), "-o", tmp, "-"]
+                   "--ephemeral"]
+            if os.name != "nt":      # on Windows the folder is not an argument (a .cmd child must not get paths from users); cwd= already sets it
+                cmd += ["-C", str(cwd)]
+            cmd += ["-o", tmp, "-"]
             out, err = _run(cmd, cwd, prompt, timeout, label)
             try:
-                ans = Path(tmp).read_text().strip()
+                ans = (trio_common.read_text(tmp) if trio_common is not None else Path(tmp).read_text()).strip()
             except OSError:
                 ans = ""
             return (ans, "") if ans else ("", err or "codex returned no answer")
@@ -342,7 +372,7 @@ def verdict(text):
 
 
 def git(cwd, *a):
-    r = subprocess.run(["git", "-C", str(cwd), *a], capture_output=True, text=True)
+    r = subprocess.run(["git", "-C", str(cwd), *a], capture_output=True, encoding="utf-8", errors="replace")
     return r.returncode, r.stdout.strip()
 
 
@@ -481,6 +511,11 @@ def flow_build(plan, task, cwd, run, rounds, in_place):
 
 # ---------- main ------------------------------------------------------------------------------
 
+def _write(path, text):
+    with open(str(path), "w", encoding="utf-8", newline="\n") as fh:
+        fh.write(text)
+
+
 class Run:
     def __init__(self, task):
         self.stamp = time.strftime("%m%d-%H%M%S")
@@ -489,13 +524,15 @@ class Run:
         self.dir.mkdir(parents=True, exist_ok=True)
 
     def save(self, name, text):
-        (self.dir / f"{name}.md").write_text(text + "\n")
+        _write(self.dir / f"{name}.md", text + "\n")
 
 
 def read_piped():
     """Piped input, if any. A file or a pipe that starts delivering within 3 s is read to the end;
     a terminal, /dev/null or a pipe nobody writes to (how other agents often launch commands) is ignored
     instead of blocking forever."""
+    if trio_common is not None:
+        return trio_common.read_piped(notice="team")
     import select, stat
     try:
         if sys.stdin is None or sys.stdin.isatty():
@@ -551,7 +588,7 @@ def main():
     else:
         plan = route(task, bool(piped.strip()), cwd)
     plan = enforce(plan, task, args, bool(piped.strip()))
-    (run.dir / "route.json").write_text(json.dumps(plan, indent=2) + "\n")
+    _write(run.dir / "route.json", json.dumps(plan, indent=2) + "\n")
     line = f"{plan['kind']}: lead {plan['lead']}, reviewer {plan['reviewer']}  ({plan.get('reason', '')}; routed by {plan['router']})"
     say("plan  " + line)
     for n in plan["notes"]:

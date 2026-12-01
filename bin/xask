@@ -31,7 +31,7 @@ def main(argv):
             if not exe:
                 sys.stderr.write("xask: grok is not installed\n")
                 return 127
-            return tc.exit_code(subprocess.call([exe] + a[1:]))
+            return tc.exit_code(subprocess.call(tc.launch_argv([exe] + a[1:])))
         if sys.stdout is not None:
             sys.stdout.flush()
         with open(live, "ab") as lo, open(live, "ab") as le:
@@ -39,7 +39,8 @@ def main(argv):
         tc.live_end("grok", rc)
         return rc
 
-    if not tc.isatty(0):
+    # a .cmd shim would let cmd.exe parse the question, so on Windows it always goes in a file
+    if not tc.isatty(0) or tc.is_batch(shutil.which("grok") or ""):
         # piped input can exceed the argv limit, so hand the whole prompt over as a file
         try:
             sys.stdin.reconfigure(errors="surrogateescape")

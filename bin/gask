@@ -21,7 +21,6 @@ def main(argv):
     args = ["gemini", "--approval-mode", "plan", "--skip-trust", "-o", "text"]
     if os.environ.get("GASK_MODEL"):
         args += ["-m", os.environ["GASK_MODEL"]]
-    args += ["-p", prompt]
     # inside a trio session, show this call in the Gemini pane (see trio-live); otherwise run it directly
     live = tc.live_start("gemini", prompt)
     exe = shutil.which("gemini")
@@ -36,7 +35,14 @@ def main(argv):
         sys.stdin.reconfigure(errors="surrogateescape")
     except (AttributeError, ValueError):
         pass
-    data = tc.read_stdin_all("gask").encode("utf-8", "surrogateescape")
+    piped = tc.read_stdin_all("gask")
+    if tc.is_batch(exe):
+        # gemini is a .cmd shim: cmd.exe would parse the question, so it travels on stdin with the piped data
+        args += ["-p", tc.STDIN_PROMPT]
+        data = ((prompt + "\n\n" + piped) if piped else prompt + "\n").encode("utf-8", "surrogateescape")
+    else:
+        args += ["-p", prompt]
+        data = piped.encode("utf-8", "surrogateescape")
     if sys.stdout is not None:
         sys.stdout.flush()
     if live:
@@ -44,7 +50,7 @@ def main(argv):
             rc = tc.run_tee(args, data, [lo, sys.stdout.buffer], [le, sys.stderr.buffer])
         tc.live_end("gemini", rc)
         return rc
-    return tc.exit_code(subprocess.run([exe] + args[1:], input=data).returncode)
+    return tc.exit_code(subprocess.run(tc.launch_argv([exe] + args[1:]), input=data).returncode)
 
 
 if __name__ == "__main__":

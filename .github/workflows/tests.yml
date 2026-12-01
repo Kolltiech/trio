@@ -16,6 +16,13 @@ jobs:
       matrix:
         os: [ubuntu-latest, macos-latest]
         python: ["3.9", "3.13"]
+        exclude:
+          # setup-python has no Python 3.9 for the newest Ubuntu image; 3.9 runs on 24.04 instead
+          - os: ubuntu-latest
+            python: "3.9"
+        include:
+          - os: ubuntu-24.04
+            python: "3.9"
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
@@ -81,5 +88,6 @@ jobs:
           if ($LASTEXITCODE -ne 0) { throw "trio help failed" }
           python bin\agents resume
           if ($LASTEXITCODE -ne 1) { throw "expected exit code 1, got $LASTEXITCODE" }
+          $global:LASTEXITCODE = 0
       - name: Platform-neutral tests (tmux and POSIX-only tests are skipped)
         run: python -m unittest discover -s tests -v

@@ -49,6 +49,10 @@ class LiveViewTests(unittest.TestCase):
         pid, live, label = (row.split("\t") + ["", "", ""])[:3]
         return pid, live == "1", label
 
+    def dump(self):
+        """Screen of the caller's pane, added to a failure message so a CI log shows why a call never started."""
+        return "caller pane:\n" + self.t("capture-pane", "-p", "-t", self.claude)
+
     def wait(self, cond, seconds=10):
         end = time.time() + seconds
         while time.time() < end:
@@ -63,7 +67,7 @@ class LiveViewTests(unittest.TestCase):
 
     def test_call_is_shown_then_the_agent_comes_back(self):
         self.ask()
-        self.assertTrue(self.wait(lambda: self.grok_slot()[1]), "the live view never took the Grok position")
+        self.assertTrue(self.wait(lambda: self.grok_slot()[1]), "the live view never took the Grok position\n" + self.dump())
         pid, _, label = self.grok_slot()
         self.assertNotEqual(pid, self.grok)
         self.assertIn("working: review this diff", label)
@@ -81,14 +85,14 @@ class LiveViewTests(unittest.TestCase):
     def test_a_pane_you_are_typing_in_is_not_taken_over(self):
         self.t("select-pane", "-t", self.grok)
         self.ask()
-        self.assertTrue(self.wait(lambda: "working" in self.grok_slot()[2]))
+        self.assertTrue(self.wait(lambda: "working" in self.grok_slot()[2]), self.dump())
         self.assertEqual(self.grok_slot()[0], self.grok)
         self.assertTrue(self.wait(lambda: "last: ✓" in self.grok_slot()[2]))
         self.assertEqual(self.out.read_text().strip(), "STUB-GROK-ANSWER")
 
     def test_enter_brings_the_agent_back_early(self):
         self.ask()
-        self.assertTrue(self.wait(lambda: self.grok_slot()[1]))
+        self.assertTrue(self.wait(lambda: self.grok_slot()[1]), self.dump())
         self.t("send-keys", "-t", self.grok_slot()[0], "Enter")
         self.assertTrue(self.wait(lambda: self.grok_slot()[0] == self.grok, 3))
 

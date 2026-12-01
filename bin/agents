@@ -31,6 +31,8 @@
 # created (not on re-attach): use it for start-up chores. Look at it with Ctrl-b 1, back with Ctrl-b 0.
 # Without TRIO_ON_START, a session in a git repo starts `trio train --auto` there instead, but only after you
 # agreed with `trio setup --train` (at most every TRIO_TRAIN_EVERY_HOURS per repo; TRIO_TRAIN=0 turns it off).
+# TRIO_GEMINI_APPROVAL=auto_edit|yolo starts the Gemini pane with that approval mode (auto_edit = file edits
+# without asking; yolo = every tool, shell commands included, without asking). Unset = Gemini asks each time.
 # In the bottom strip:  team "task"  hands one task to all four and prints the result.
 # Keys: Ctrl-b then arrow = move between panes · Ctrl-b z = zoom a pane full-screen (again to undo)
 #       Ctrl-b d = detach (agents keep running) · mouse click/scroll works.
@@ -141,7 +143,11 @@ trio_agent_cmd() {
   case "$1" in
     claude) command -v claude >/dev/null && c="claude" ;;
     grok)   command -v grok   >/dev/null && { c="grok";   (( $2 )) && c="grok -w"; } ;;
-    gemini) command -v gemini >/dev/null && { c="gemini"; (( $2 )) && c="gemini -w"; } ;;
+    gemini) command -v gemini >/dev/null && {
+              c="gemini"; (( $2 )) && c="gemini -w"
+              # TRIO_GEMINI_APPROVAL: how much Gemini does without asking. Anything else (or unset) keeps its prompts.
+              case "$TRIO_GEMINI_APPROVAL" in auto_edit|yolo) c="$c --approval-mode $TRIO_GEMINI_APPROVAL" ;; esac
+            } ;;
     codex)  command -v codex  >/dev/null && { c="codex";  (( $2 )) && c="codex --worktree"; } ;;
     local)
       c="$TRIO_LOCAL_CMD"
@@ -586,7 +592,8 @@ if [[ -z "$local_cmd" ]]; then
 fi
 command -v claude >/dev/null && tmux send-keys -t "$claude_pane" 'claude' C-m
 command -v grok   >/dev/null && tmux send-keys -t "$grok_pane" "grok$wt" C-m
-command -v gemini >/dev/null && tmux send-keys -t "$gemini_pane" "gemini$wt" C-m
+gemini_cmd="$(trio_agent_cmd gemini $(( ${#wt} > 0 )))"   # one place builds it, so TRIO_GEMINI_APPROVAL applies here too
+[[ -n "$gemini_cmd" ]] && tmux send-keys -t "$gemini_pane" "$gemini_cmd" C-m
 (( have_codex )) && tmux send-keys -t "$codex_pane" "codex${wt:+ --worktree}" C-m
 [[ -n "$local_cmd" ]] && tmux send-keys -t "$kai_pane" "$local_cmd" C-m
 

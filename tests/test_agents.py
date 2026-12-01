@@ -74,6 +74,21 @@ class AgentsSessionTests(IsolatedCase):
         self.log.unlink(); (self.tmp / "tmux.log.n").unlink()
         self.assertIn("send-keys -t %5 my-cmd C-m", self.start(TRIO_LOCAL_CMD="my-cmd"))
 
+    def test_gemini_approval_mode_is_opt_in(self):
+        self.add("gemini", "#!/bin/sh\nexit 0\n")
+        self.assertNotIn("--approval-mode", self.start())
+        self.log.unlink(); (self.tmp / "tmux.log.n").unlink()
+        self.assertIn("gemini --approval-mode yolo C-m", self.start(TRIO_GEMINI_APPROVAL="yolo"))
+        self.log.unlink(); (self.tmp / "tmux.log.n").unlink()
+        self.assertIn("gemini --approval-mode auto_edit C-m", self.start(TRIO_GEMINI_APPROVAL="auto_edit"))
+        self.log.unlink(); (self.tmp / "tmux.log.n").unlink()
+        # a typo or an unknown value never switches prompts off
+        self.assertNotIn("--approval-mode", self.start(TRIO_GEMINI_APPROVAL="yes; rm -rf x"))
+        self.log.unlink(); (self.tmp / "tmux.log.n").unlink()
+        (self.cfg / "trio").mkdir(exist_ok=True)
+        (self.cfg / "trio" / "config").write_text("TRIO_GEMINI_APPROVAL=yolo\n")
+        self.assertIn("gemini --approval-mode yolo C-m", self.start())
+
     def test_lask_unavailable_means_plain_shell(self):
         self.add("lask", "#!/bin/sh\nexit 1\n")
         self.assertNotIn("send-keys -t %5", self.start())

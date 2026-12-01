@@ -240,6 +240,7 @@ as data and never executed. **An environment variable of the same name always wi
 | `TRIO_TRAIN` | unset (off) | `1` (written by `trio setup --train`) lets sessions train in the background; `0` in the environment forces it off |
 | `TRIO_TRAIN_EVERY_HOURS` | `20` | Minimum gap between automatic runs per repo |
 | `TRIO_LOCAL_CMD` | `kai` if installed, else `lask -i` if a local model answers, else a shell | Fourth pane |
+| `TRIO_GEMINI_APPROVAL` | unset (Gemini asks before each edit or command) | `auto_edit` = the Gemini pane edits files without asking; `yolo` = it runs every tool, shell commands included, without asking. Only choose `yolo` if you are happy for Gemini to run any command your shell can |
 | `TRIO_ON_START` | unset | Command run once in a background `auto` window when a session is created (replaces auto-training) |
 | `TRIO_STATUS` | `1` | `0` = `trio setup` leaves the agents' status rows alone |
 | `TRIO_STATUS_WARN`, `TRIO_STATUS_CRIT` | `50`, `80` | Context % where the status row warns / says compact now |

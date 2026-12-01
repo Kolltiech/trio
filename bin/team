@@ -128,8 +128,16 @@ def local_up():
         return False
 
 
+def _which(name):
+    return trio_common.which(name) if trio_common is not None else shutil.which(name)
+
+
+def git_head():
+    return trio_common.git_cmd() if trio_common is not None else ["git"]
+
+
 def available(agent):
-    return local_up() if agent == "local" else shutil.which(agent) is not None
+    return local_up() if agent == "local" else _which(agent) is not None
 
 
 def _run(cmd, cwd, stdin, timeout, label):
@@ -176,6 +184,15 @@ def run_agent(agent, prompt, cwd, edit=False, label=""):
 
 
 def _run_agent(agent, prompt, cwd, edit=False, label=""):
+    try:
+        return _run_agent_inner(agent, prompt, cwd, edit, label)
+    except Exception as e:           # an argument that is refused (trio_common.UserError) is an answer, not a crash
+        if trio_common is not None and isinstance(e, trio_common.UserError):
+            return "", str(e)
+        raise
+
+
+def _run_agent_inner(agent, prompt, cwd, edit=False, label=""):
     """Returns (text, error). The prompt always travels by stdin or a 0600 file, never on argv."""
     timeout = BUILD_TIMEOUT if edit else READ_TIMEOUT
     prompt = prompt.replace("@OWNER@", OWNER)
@@ -216,7 +233,8 @@ def _run_agent(agent, prompt, cwd, edit=False, label=""):
         finally:
             os.unlink(tmp)
     if agent == "claude":
-        cmd = ["claude", "--print", "--output-format", "text", "--model", CLAUDE_MODEL,
+        model = trio_common.checked_model(CLAUDE_MODEL, "TEAM_CLAUDE_MODEL") if trio_common is not None else CLAUDE_MODEL
+        cmd = ["claude", "--print", "--output-format", "text", "--model", model,
                "--permission-mode", "auto" if edit else "plan"]
         return _run(cmd, cwd, prompt, timeout, label)
     if agent == "local":
@@ -372,7 +390,7 @@ def verdict(text):
 
 
 def git(cwd, *a):
-    r = subprocess.run(["git", "-C", str(cwd), *a], capture_output=True, encoding="utf-8", errors="replace")
+    r = subprocess.run(git_head() + ["-C", str(cwd), *a], capture_output=True, encoding="utf-8", errors="replace")
     return r.returncode, r.stdout.strip()
 
 

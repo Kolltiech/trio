@@ -79,14 +79,14 @@ def team_exe():
     here = Path(__file__).resolve().parent / "team"
     if here.is_file() and os.access(here, os.X_OK):
         return str(here)
-    return None if tc.is_windows() else shutil.which("team")
+    return None if tc.is_windows() else tc.which("team")
 
 
 def availability():
     """tool name -> None when usable, else a reason it is not."""
     out = {}
     for t, cli in CLI_FOR.items():
-        out[t] = None if shutil.which(cli) else f"{cli} is not installed"
+        out[t] = None if tc.which(cli) else f"{cli} is not installed"
     out["ask_local"] = None if tc.local_models(timeout=1) is not None else f"no local model answering at {tc.local_url()}"
     te = team_exe()
     out["team_plan"] = out["team_run"] = None if te else "the `team` command is not installed"

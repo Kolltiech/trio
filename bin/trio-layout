@@ -166,7 +166,7 @@ def describe(spec):
 
 def load_saved():
     try:
-        with open(layout_file()) as f:
+        with open(layout_file(), encoding="utf-8") as f:
             data = json.load(f)
         if isinstance(data, dict) and isinstance(data.get("columns"), list):
             return data
@@ -179,7 +179,7 @@ def write_saved(spec):
     path = layout_file()
     os.makedirs(os.path.dirname(path), exist_ok=True)
     tmp = f"{path}.{os.getpid()}.tmp"
-    with open(tmp, "w") as f:
+    with open(tmp, "w", encoding="utf-8") as f:
         json.dump(spec, f, indent=1)
         f.write("\n")
     os.replace(tmp, path)

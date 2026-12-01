@@ -39,6 +39,7 @@
 # Keys: Ctrl-b then arrow = move between panes · Ctrl-b z = zoom a pane full-screen (again to undo)
 #       Ctrl-b d = detach (agents keep running) · mouse click/scroll works.
 
+import ntpath
 import os
 import re
 import shlex
@@ -270,7 +271,7 @@ def sibling(name):
     p = os.path.join(HERE, name)
     if os.path.isfile(p):
         return p
-    found = shutil.which(name)
+    found = tc.which(name)
     if found and native_windows() and found.lower().endswith((".cmd", ".bat", ".exe")):
         return None      # a shim is not a script Python can run; the real scripts sit next to this file
     return found
@@ -354,7 +355,7 @@ def resolve(arg):
 
 def read_recent():
     try:
-        with open(os.path.join(cfg_dir(), "recent")) as f:
+        with open(os.path.join(cfg_dir(), "recent"), encoding="utf-8", errors="replace") as f:
             return [l.rstrip("\n") for l in f if l.strip()]
     except OSError:
         return []
@@ -365,7 +366,7 @@ def remember(directory):
     keep = [directory] + [d for d in read_recent() if d != directory]
     try:
         os.makedirs(cfg_dir(), exist_ok=True)
-        with open(os.path.join(cfg_dir(), "recent"), "w") as f:
+        with open(os.path.join(cfg_dir(), "recent"), "w", encoding="utf-8", newline="\n") as f:
             f.write("".join(d + "\n" for d in keep[:30]))
     except OSError:
         pass
@@ -428,7 +429,7 @@ def claude_takes_name():
     """True when the installed Claude Code has -n/--name (asked once per run, 5 s at most; any failure = no)."""
     if not _CLAUDE_NAME_FLAG:
         ok = False
-        exe = shutil.which("claude")
+        exe = tc.which("claude")
         if exe:
             try:
                 p = subprocess.run([exe, "--help"], stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
@@ -445,22 +446,22 @@ def agent_cmd(role, own_worktree, project=None):
     the project, when the installed Claude supports it and TRIO_NAME_AGENTS is not 0."""
     c = ""
     if role == "claude":
-        if shutil.which("claude"):
+        if tc.which("claude"):
             c = "claude"
             if project and not tc.truthy_off(os.environ.get("TRIO_NAME_AGENTS", "1")) and claude_takes_name():
                 c = "claude -n " + shlex.quote(project.lstrip("-") or "project")
     elif role == "grok":
-        if shutil.which("grok"):
+        if tc.which("grok"):
             c = "grok -w" if own_worktree else "grok"
     elif role == "gemini":
-        if shutil.which("gemini"):
+        if tc.which("gemini"):
             c = "gemini -w" if own_worktree else "gemini"
             # TRIO_GEMINI_APPROVAL: how much Gemini does without asking. Anything else (or unset) keeps its prompts.
             mode = os.environ.get("TRIO_GEMINI_APPROVAL", "")
             if mode in ("auto_edit", "yolo"):
                 c += " --approval-mode " + mode
     elif role == "codex":
-        if shutil.which("codex"):
+        if tc.which("codex"):
             c = "codex --worktree" if own_worktree else "codex"
     elif role == "local":
         c = os.environ.get("TRIO_LOCAL_CMD", "")
@@ -471,11 +472,17 @@ def agent_cmd(role, own_worktree, project=None):
 
 
 def lask_available():
-    exe = shutil.which("lask")
+    exe = tc.which("lask")
     if not exe:
         return False
+    argv = [exe, "--available"]
+    if native_windows():                      # never through a launcher: Python plus the script beside this one
+        script = os.path.join(HERE, "lask")
+        if not os.path.isfile(script):
+            return False
+        argv = [sys.executable, script, "--available"]
     try:
-        return subprocess.run([exe, "--available"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+        return subprocess.run(argv, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
                               stdin=subprocess.DEVNULL).returncode == 0
     except OSError:
         return False
@@ -503,7 +510,7 @@ def on_start(session, directory):
         pane = tmux_out("new-window", "-d", "-t", session + ":", "-n", "auto", "-c", directory, "-P", "-F", "#{pane_id}")
         tmux("send-keys", "-t", pane, cmd, "C-m")
         return
-    train = shutil.which("trio-train")
+    train = tc.which("trio-train")
     if train:
         try:
             due = subprocess.run([train, "--auto-check"], cwd=directory, stdin=subprocess.DEVNULL,
@@ -662,7 +669,7 @@ def apply_layout(session):
 
 def is_git_work_tree(d):
     try:
-        return subprocess.run(["git", "-C", d, "rev-parse", "--is-inside-work-tree"], stdout=subprocess.DEVNULL,
+        return subprocess.run(tc.git_cmd() + ["-C", d, "rev-parse", "--is-inside-work-tree"], stdout=subprocess.DEVNULL,
                               stderr=subprocess.DEVNULL, stdin=subprocess.DEVNULL).returncode == 0
     except OSError:
         return False
@@ -820,14 +827,14 @@ def install_commands():
         """Never replaces a file that differs."""
         if os.path.exists(path):
             try:
-                same = open(path).read().rstrip("\n") == content.rstrip("\n")
+                same = tc.read_text(path).rstrip("\n") == content.rstrip("\n")
             except OSError:
                 same = False
             out(("  already there  " if same else "  left alone (different file exists)  ") + path)
             return
         try:
             os.makedirs(os.path.dirname(path), exist_ok=True)
-            with open(path, "w") as f:
+            with open(path, "w", encoding="utf-8", newline="\n") as f:
                 f.write(content + "\n")
             out("  added  " + path)
         except OSError:
@@ -924,7 +931,7 @@ def start_session(args):
     if not plain:
         remember(directory)
 
-    have_codex = bool(shutil.which("codex"))
+    have_codex = bool(tc.which("codex"))
     layout_id = "%dc" % LAYOUT if have_codex else str(LAYOUT)
 
     def attach():
@@ -989,7 +996,7 @@ def start_session(args):
     if rows < 24:
         rows = 50
 
-    if not shutil.which("tmux"):
+    if not tc.which("tmux"):
         err("trio: tmux is not installed (brew install tmux, or: apt install tmux)")
         return 1
     rc, claude_pane = tmux("new-session", "-d", "-s", name, "-n", "agents", "-c", directory,
@@ -1048,7 +1055,7 @@ def start_session(args):
     claude_cmd = agent_cmd("claude", 0, None if plain else os.path.basename(directory.rstrip("/")))
     if claude_cmd:
         tmux("send-keys", "-t", claude_pane, claude_cmd, "C-m")
-    if shutil.which("grok"):
+    if tc.which("grok"):
         tmux("send-keys", "-t", grok_pane, "grok" + wt, "C-m")
     gemini_cmd = agent_cmd("gemini", 1 if wt else 0)   # one place builds it, so TRIO_GEMINI_APPROVAL applies here too
     if gemini_cmd:
@@ -1061,16 +1068,31 @@ def start_session(args):
     # start-up chores are for projects; a plain session has nothing to train on yet
     if not plain:
         on_start(name, directory)
-    if shutil.which("trio"):
+    if tc.which("trio"):
         tmux("send-keys", "-t", team_pane, "clear; trio welcome", "C-m")
 
     tmux("select-pane", "-t", team_pane)
     return attach()
 
 
+def pane_exe(name):
+    """Absolute path of a program for a pane, or None (not installed, or its path cannot be passed to Windows
+    Terminal safely). One blunt rule: such a pane is a plain shell and one sentence says why. A bare name is never
+    used: cmd.exe would also look for it in the current folder."""
+    exe = tc.which(name)
+    if not exe:
+        return None
+    if trio_wt.SAFE_WORD.match(exe):
+        return exe
+    err("trio: %s is at %s, which cannot be given to Windows Terminal safely (spaces or special characters in the "
+        "path); its pane is a plain shell. Install it where the path is plain, for example under C:\\tools." % (name, exe))
+    return None
+
+
 def windows_pane_words(role, own_worktree, project=None):
-    """Program and words for one pane on Windows, as a list ([] = a plain shell). No text of the user's goes
-    into a .cmd program's arguments: the project name is checked, TRIO_LOCAL_CMD is checked word by word."""
+    """Program and words for one pane on Windows, as a list ([] = a plain shell). The program is its absolute
+    path. No text of the user's goes into a .cmd program's arguments: the project name is checked,
+    TRIO_LOCAL_CMD is checked word by word."""
     if role == "local":
         c = os.environ.get("TRIO_LOCAL_CMD", "")
         if c:
@@ -1078,20 +1100,25 @@ def windows_pane_words(role, own_worktree, project=None):
             if words is None:
                 err("trio: TRIO_LOCAL_CMD has characters that cannot be passed safely to Windows Terminal "
                     "(only letters, digits and . _ : / \\ ~ = + @ - are allowed); the local pane is a plain shell")
-            return words or []
-        return ["lask", "-i"] if lask_available() else []
+                return []
+            exe = pane_exe(words[0]) if not os.path.isabs(words[0]) else words[0]
+            return [exe] + words[1:] if exe else []
+        exe = pane_exe("lask") if lask_available() else None
+        return [exe, "-i"] if exe else []
     if role == "claude":
-        if not shutil.which("claude"):
+        exe = pane_exe("claude")
+        if not exe:
             return []
-        words = ["claude"]
+        words = [exe]
         if project and not tc.truthy_off(os.environ.get("TRIO_NAME_AGENTS", "1")) and claude_takes_name():
             name = project.lstrip("-")
             if trio_wt.SAFE_PROJECT.match(name):
                 words += ["-n", name]
         return words
-    if not shutil.which(role):
+    exe = pane_exe(role)
+    if not exe:
         return []
-    words = [role]
+    words = [exe]
     if role == "grok" and own_worktree:
         words.append("-w")
     elif role == "gemini":
@@ -1115,7 +1142,7 @@ def start_windows_session(args, worktree):
         directory = resolve(args[0])
         if directory is None:
             return 1
-    wt = shutil.which("wt")
+    wt = tc.which("wt")
     if not wt:
         err(WT_MISSING)
         return 1
@@ -1133,14 +1160,17 @@ def start_windows_session(args, worktree):
         err("trio: %s is not a git repo, ignoring -w" % directory)
         own = False
     project = os.path.basename(directory.rstrip("\\/")) or "project"
-    have_codex = bool(shutil.which("codex"))
-    team_words = ["trio", "welcome"] if shutil.which("trio") else []
+    have_codex = bool(tc.which("codex"))
+    trio_exe = pane_exe("trio")
+    team_words = [trio_exe, "welcome"] if trio_exe else []
     panes = {r: (default_label(r), windows_pane_words(r, own, None if (r != "claude" or plain) else project))
              for r in ("claude", "grok", "gemini", "codex", "local")}
     panes["team"] = (default_label("team"), team_words)
     title = "trio" if plain else "trio \u00b7 %s" % project
     try:
-        tokens = trio_wt.build(directory, title, panes, have_codex)
+        cmd_exe = ntpath.join(os.environ.get("SystemRoot") or "C:\\Windows", "System32", "cmd.exe")
+        tokens = trio_wt.build(directory, title, panes, have_codex,
+                               cmd_exe if trio_wt.SAFE_WORD.match(cmd_exe) else "cmd")
         argv = tc.launch_argv([wt] + tokens)
     except tc.UserError as e:
         err("trio: %s" % e)

@@ -5,6 +5,7 @@
 # Overrides: TRIO_BIN_DIR = where the scripts go (default %USERPROFILE%\.local\bin), TRIO_REPO_URL,
 # TRIO_REPO_REF (pin a tag or commit). It changes nothing outside those folders: no registry, no PATH edit
 # (it prints the one command that adds the folder to your PATH and leaves it to you).
+# TRIO_LAUNCHERS=cmd forces .cmd launchers (less safe: see below). Normally real .exe launchers are written.
 # TRIO_PYTHON = the Python the launchers run, instead of the automatic choice: a full path, or plain words such
 # as `py -3.12` (letters, digits and . _ : - and spaces only).
 # Needs Python 3.9 or newer (the `py` launcher or `python`) and git for the piped form.
@@ -49,21 +50,27 @@ function Install-Trio {
     # placeholder named python.exe is not).
     $check = 'import sys; sys.exit(0 if sys.version_info >= (3, 9) else 1)'
     $runner = $null
+    $pyCmd = $null
+    $pyArgs = @()
     if ($env:TRIO_PYTHON) {
         if (Test-Path -LiteralPath $env:TRIO_PYTHON -PathType Leaf) {
             $runner = '"' + $env:TRIO_PYTHON + '"'
+            $pyCmd = $env:TRIO_PYTHON
         } elseif ($env:TRIO_PYTHON -match '^[A-Za-z0-9._: -]+$') {
             $runner = $env:TRIO_PYTHON
+            $words = $env:TRIO_PYTHON -split ' +'
+            $pyCmd = $words[0]
+            $pyArgs = @($words | Select-Object -Skip 1)
         } else {
             throw 'install: TRIO_PYTHON must be the path of a program, or plain words such as: py -3.12'
         }
     } elseif (Get-Command py -ErrorAction SilentlyContinue) {
         & py -3 -c $check 2>$null
-        if ($LASTEXITCODE -eq 0) { $runner = 'py -3' }
+        if ($LASTEXITCODE -eq 0) { $runner = 'py -3'; $pyCmd = 'py'; $pyArgs = @('-3') }
     }
     if (-not $runner -and (Get-Command python -ErrorAction SilentlyContinue)) {
         & python -c $check 2>$null
-        if ($LASTEXITCODE -eq 0) { $runner = 'python' }
+        if ($LASTEXITCODE -eq 0) { $runner = 'python'; $pyCmd = 'python' }
     }
     if (-not $runner) { throw 'install: Python 3.9 or newer is needed (install it from python.org or the Microsoft Store, then run this again)' }
 
@@ -80,14 +87,36 @@ function Install-Trio {
         'lask' = 'lask'; 'trio-setup' = 'trio-setup'; 'trio-train' = 'trio-train'; 'trio-mcp' = 'trio-mcp'
         'trio-statusline' = 'trio-statusline'; 'trio-layout' = 'trio-layout'; 'trio-live' = 'trio-live'
     }
-    $ascii = New-Object System.Text.ASCIIEncoding
-    foreach ($name in $commands.Keys) {
-        $script = $commands[$name]
-        # %* hands every argument on as it was given; the exit code is the script's. CRLF, no byte-order mark.
-        $text = "@echo off`r`n$runner `"%~dp0$script`" %*`r`nexit /b %ERRORLEVEL%`r`n"
-        [System.IO.File]::WriteAllText((Join-Path $bin "$name.cmd"), $text, $ascii)
+
+    # A real .exe launcher per command: cmd.exe never parses the arguments, so text with quotes and & in it cannot
+    # run anything. Only if none can be made (or TRIO_LAUNCHERS=cmd) the .cmd launchers are written, with a warning.
+    $kind = 'cmd'
+    if ($env:TRIO_LAUNCHERS -ne 'cmd') {
+        $mk = Join-Path $bin 'trio_mkexe.py'
+        $why = (& $pyCmd @pyArgs $mk $bin 2>&1 | Out-String).Trim()
+        if ($LASTEXITCODE -eq 0) { $kind = 'exe' }
+    } else {
+        $why = 'TRIO_LAUNCHERS=cmd'
     }
-    Write-Host "installed $n files and $($commands.Count) commands (launchers: $runner) -> $bin"
+    if ($kind -eq 'exe') {
+        foreach ($name in $commands.Keys) {
+            $old = Join-Path $bin "$name.cmd"
+            if (Test-Path -LiteralPath $old) { Remove-Item -LiteralPath $old -Force }
+        }
+    } else {
+        $ascii = New-Object System.Text.ASCIIEncoding
+        foreach ($name in $commands.Keys) {
+            $script = $commands[$name]
+            # %* hands the arguments on, but cmd.exe has already parsed them (and runs & or | after a stray quote)
+            $text = "@echo off`r`n$runner `"%~dp0$script`" %*`r`nexit /b %ERRORLEVEL%`r`n"
+            [System.IO.File]::WriteAllText((Join-Path $bin "$name.cmd"), $text, $ascii)
+        }
+        Write-Host "WARNING: no .exe launchers could be made ($why)."
+        Write-Host "WARNING: wrote .cmd launchers instead. cmd.exe parses the arguments of a .cmd file a second time, so text"
+        Write-Host "WARNING: with quotes and & in it can run commands: do not give trio, team, gask, xask or cask text you do not control."
+        Write-Host "WARNING: Run the scripts directly instead: $runner <folder>\team ..."
+    }
+    Write-Host "installed $n files and $($commands.Count) commands (launchers: .$kind, Python: $runner) -> $bin"
 
     $onPath = $false
     foreach ($p in ($env:PATH -split ';')) {
@@ -97,7 +126,8 @@ function Install-Trio {
         Write-Host "$bin is on your PATH."
     } else {
         Write-Host "note: $bin is not on your PATH. To add it for your user, run:"
-        Write-Host "  [Environment]::SetEnvironmentVariable('Path', '$bin;' + [Environment]::GetEnvironmentVariable('Path', 'User'), 'User')"
+        $quoted = $bin.Replace("'", "''")
+        Write-Host "  [Environment]::SetEnvironmentVariable('Path', '$quoted;' + [Environment]::GetEnvironmentVariable('Path', 'User'), 'User')"
         Write-Host "then open a new terminal."
     }
     foreach ($c in 'wt', 'claude', 'grok', 'gemini', 'codex') {

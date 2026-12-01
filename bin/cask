@@ -19,7 +19,7 @@ def main(argv):
     prompt = " ".join(argv)
     args = ["codex", "exec", "-s", "read-only", "--skip-git-repo-check", "--ephemeral"]
     if os.environ.get("CASK_MODEL"):
-        args += ["-m", os.environ["CASK_MODEL"]]
+        args += ["-m", tc.checked_model(os.environ["CASK_MODEL"], "CASK_MODEL")]
     tmpdir = os.environ.get("TMPDIR") or tempfile.gettempdir()
     fd, out = tempfile.mkstemp(prefix="cask.", dir=tmpdir)
     os.close(fd)

@@ -20,10 +20,10 @@ def main(argv):
     prompt = " ".join(argv)
     args = ["gemini", "--approval-mode", "plan", "--skip-trust", "-o", "text"]
     if os.environ.get("GASK_MODEL"):
-        args += ["-m", os.environ["GASK_MODEL"]]
+        args += ["-m", tc.checked_model(os.environ["GASK_MODEL"], "GASK_MODEL")]
     # inside a trio session, show this call in the Gemini pane (see trio-live); otherwise run it directly
     live = tc.live_start("gemini", prompt)
-    exe = shutil.which("gemini")
+    exe = tc.which("gemini")
     if not exe:
         sys.stderr.write("gask: gemini is not installed\n")
         if live:

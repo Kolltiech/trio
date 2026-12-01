@@ -8,7 +8,7 @@ from pathlib import Path
 from helpers import IsolatedCase, ROOT, BIN
 
 EXPECTED = ["agents", "team", "gask", "xask", "cask", "lask", "trio-statusline", "trio-layout", "trio-live", "trio_status.py", "trio-setup", "trio-train", "trio-mcp",
-            "trio_common.py", "trio_setup.py", "trio_train.py", "trio_mcp.py", "trio_lask.py", "trio_wt.py"]
+            "trio_common.py", "trio_setup.py", "trio_train.py", "trio_mcp.py", "trio_lask.py", "trio_wt.py", "trio_mkexe.py"]
 
 
 @unittest.skipIf(os.name == "nt", "install.sh is a POSIX shell script; install.ps1 is tested in test_windows.py")

@@ -138,7 +138,7 @@ def start(agent, pid, title):
     caller = next((p["role"] for p in panes(session) if p["id"] == me), "") or "another pane"
     with open(os.open(log, os.O_WRONLY | os.O_CREAT | (os.O_TRUNC if fresh else os.O_APPEND), 0o600), "a") as f:
         f.write(f"\n\033[1m▶ {time.strftime('%H:%M:%S')}  {title}\033[0m\n\033[2m  asked from the {caller} pane · running in the background\033[0m\n\n")
-    with open(os.path.join(tdir, str(pid)), "w") as f:
+    with open(os.path.join(tdir, str(pid)), "w", encoding="utf-8") as f:
         f.write(title)
     base = base_label(target, agent)
     head = base.split(" · ")[0]
@@ -174,7 +174,7 @@ def end(agent, pid, rc):
     title, took = "", 0
     try:
         took = int(time.time() - os.stat(token).st_mtime)
-        with open(token) as f:
+        with open(token, encoding="utf-8") as f:
             title = f.read().strip()
         os.unlink(token)
     except OSError:
@@ -182,12 +182,12 @@ def end(agent, pid, rc):
     ok = str(rc) == "0"
     mark = "✓" if ok else "✗"
     try:
-        with open(os.path.join(d, agent + ".log"), "a") as f:
+        with open(os.path.join(d, agent + ".log"), "a", encoding="utf-8") as f:
             colour = "32" if ok else "31"
             f.write(f"\n\033[{colour}m{mark} {'done' if ok else 'failed (exit ' + str(rc) + ')'} in {took}s\033[0m\n")
     except OSError:
         pass
-    with open(os.path.join(d, agent + ".last"), "w") as f:
+    with open(os.path.join(d, agent + ".last"), "w", encoding="utf-8") as f:
         f.write(f"{mark} {title} ({took}s)")
     target = find(session, agent)
     if target and not target["live"] and not tokens(d, agent):
@@ -201,7 +201,7 @@ def restore(session, agent, parked, viewer):
     d = state_dir(session)
     last = ""
     try:
-        with open(os.path.join(d, agent + ".last")) as f:
+        with open(os.path.join(d, agent + ".last"), encoding="utf-8") as f:
             last = f.read().strip()
     except OSError:
         pass
@@ -248,7 +248,7 @@ def view(session, agent, parked):
                 if size < pos:
                     pos = 0
                 if size > pos:
-                    with open(log, "r", errors="replace") as f:
+                    with open(log, "r", encoding="utf-8", errors="replace") as f:
                         f.seek(pos)
                         chunk = f.read()
                         pos = f.tell()

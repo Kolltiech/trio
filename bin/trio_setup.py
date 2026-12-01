@@ -86,7 +86,7 @@ def render(values, extra):
 
 def git_user_name():
     try:
-        r = subprocess.run(["git", "config", "user.name"], capture_output=True, text=True, timeout=5,
+        r = subprocess.run(tc.git_cmd() + ["config", "user.name"], capture_output=True, text=True, timeout=5,
                            stdin=subprocess.DEVNULL)
         return r.stdout.strip()
     except (OSError, subprocess.SubprocessError):

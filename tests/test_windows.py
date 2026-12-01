@@ -68,12 +68,98 @@ class CheckArgsTests(unittest.TestCase):
         (d / "tool.exe").write_bytes(b"MZ")
         env = {"PATH": str(d), "PATHEXT": ".COM;.EXE;.BAT;.CMD"}
         with mock.patch.object(tc, "is_windows", return_value=True), mock.patch.dict(os.environ, env):
-            with mock.patch.object(shutil, "which", side_effect=lambda n, **k: str(d / (n + ".cmd"))):
+            with mock.patch.object(tc, "which", side_effect=lambda n, **k: str(d / (n + ".cmd"))):
                 with self.assertRaises(tc.UserError):
                     tc.launch_argv(["tool", "--model", "x & calc"])
                 self.assertEqual(tc.launch_argv(["tool", "--model", "gpt-5"])[1:], ["--model", "gpt-5"])
-            with mock.patch.object(shutil, "which", side_effect=lambda n, **k: str(d / (n + ".exe"))):
+            with mock.patch.object(tc, "which", side_effect=lambda n, **k: str(d / (n + ".exe"))):
                 self.assertEqual(tc.launch_argv(["tool", "x & calc"])[1:], ["x & calc"])      # an .exe takes any text
+
+
+class ResolverTests(unittest.TestCase):
+    """tc.which on Windows: PATH x PATHEXT walked by us; the current folder, '.', empty and relative entries never count."""
+
+    def setUp(self):
+        self.d = Path(tempfile.mkdtemp())
+        self.addCleanup(shutil.rmtree, str(self.d), True)
+        self.real, self.cwd = self.d / "real", self.d / "cwd"
+        self.real.mkdir()
+        self.cwd.mkdir()
+        ext = ".cmd" if os.name == "nt" else ""
+        for folder in (self.real, self.cwd):
+            f = folder / ("tool" + ext)
+            f.write_text("@echo off\r\n" if os.name == "nt" else "#!/bin/sh\n")
+            f.chmod(0o755)
+        self.ext = ext
+        self.old = os.getcwd()
+        os.chdir(str(self.cwd))
+        self.addCleanup(os.chdir, self.old)
+        p = mock.patch.object(tc, "is_windows", return_value=True)
+        p.start()
+        self.addCleanup(p.stop)
+
+    def look(self, path):
+        with mock.patch.dict(os.environ, {"PATH": path}):
+            return tc.which("tool")
+
+    def test_the_current_folder_is_never_used_even_when_it_is_on_the_path(self):
+        want = str(self.real / ("tool" + self.ext))
+        for path in (os.pathsep.join([str(self.cwd), str(self.real)]), os.pathsep.join([".", str(self.real)]),
+                     os.pathsep.join(["", str(self.real)]), os.pathsep.join(["relative", str(self.real)]),
+                     os.pathsep.join(['"%s"' % self.cwd, str(self.real)])):
+            self.assertEqual(self.look(path), want, path)
+
+    def test_nothing_found_means_none_not_a_bare_name(self):
+        self.assertIsNone(self.look(os.pathsep.join([str(self.cwd), ".", ""])))
+
+    def test_the_answer_is_absolute_and_a_given_path_must_be_absolute(self):
+        self.assertTrue(os.path.isabs(self.look(str(self.real))))
+        self.assertIsNone(tc.which("." + os.sep + "tool" + self.ext))
+        self.assertIsNone(tc.which(os.path.join("cwd", "tool")))
+
+    def test_git_command_is_absolute_or_cannot_start(self):
+        with mock.patch.dict(os.environ, {"PATH": os.pathsep.join([str(self.cwd)])}):
+            head = tc.git_cmd()
+        self.assertEqual(len(head), 1)
+        self.assertTrue(os.path.isabs(head[0]) or "\\" in head[0], head)
+        self.assertNotEqual(head[0], "git")
+
+    def test_launch_argv_refuses_a_program_that_is_only_in_the_current_folder(self):
+        with mock.patch.dict(os.environ, {"PATH": str(self.cwd)}):
+            with self.assertRaises(tc.UserError):
+                tc.launch_argv(["tool", "x"])
+
+
+class ModelNameTests(IsolatedCase):
+    """A model name from the environment must start with a letter or digit (an option such as --yolo is not one)."""
+
+    def test_checked_model(self):
+        for ok in ("gpt-5.1", "models/gemini-2.5-pro", "qwen2.5-coder:7b", "sonnet", "claude-opus 4"):
+            self.assertEqual(tc.checked_model(ok, "X"), ok)
+        for bad in ("--yolo", "-m", "--dangerously-skip-permissions", " x", "", "x & y", "x\ny", "\u00e9x", "%PATH%"):
+            with self.assertRaises(tc.UserError, msg=bad):
+                tc.checked_model(bad, "X")
+
+    def test_the_scripts_refuse_option_like_models_on_every_platform(self):
+        for script, key in (("gask", "GASK_MODEL"), ("xask", "XASK_MODEL"), ("cask", "CASK_MODEL")):
+            r = self.run_script(script, "q", stdin="", env={key: "--yolo"})
+            self.assertEqual(r.returncode, 1, (script, r.stdout, r.stderr))
+            self.assertEqual(len(r.stderr.strip().splitlines()), 1, r.stderr)
+            self.assertIn("plain model name", r.stderr)
+        self.assertFalse(os.path.exists(os.environ["STUB_LOG"]))               # no CLI was started
+
+    def test_oneshot_and_team_refuse_them_too(self):
+        os.environ["TEAM_CLAUDE_MODEL"] = "--dangerously-skip-permissions"
+        text, err = tc.oneshot("claude", "hello", self.tmp, 30)
+        self.assertEqual(text, "")
+        self.assertIn("plain model name", err)
+        os.environ.pop("TEAM_CLAUDE_MODEL")
+        os.environ["TEAM_CODEX_MODEL"] = "--yolo"
+        make_stub(self.stubdir, "codex")
+        text, err = tc.oneshot("codex", "hello", self.tmp, 30)
+        self.assertEqual(text, "")
+        self.assertIn("plain model name", err)
+        self.assertFalse(os.path.exists(os.environ["STUB_LOG"]))
 
 
 class StdinReaderTests(unittest.TestCase):
@@ -160,6 +246,50 @@ class ProcessTests(unittest.TestCase):
         while time.time() < deadline and any(trio_train.pid_alive(p) for p in pids):
             time.sleep(0.2)
         self.assertEqual([trio_train.pid_alive(p) for p in pids], [False, False], pids)
+
+    def test_a_grandchild_holding_stdout_is_killed_even_after_the_child_exited(self):
+        d = Path(tempfile.mkdtemp())
+        self.addCleanup(shutil.rmtree, str(d), True)
+        script = d / "child2.py"
+        script.write_text(textwrap.dedent("""
+            import os, subprocess, sys
+            d = sys.argv[1]
+            subprocess.Popen([sys.executable, "-c", "import os,time,sys; open(sys.argv[1],'w').write(str(os.getpid())); time.sleep(120)",
+                              os.path.join(d, "grandchild.pid")])          # inherits our stdout and keeps it open
+            open(os.path.join(d, "child.pid"), "w").write(str(os.getpid()))
+            # the child exits now; the grandchild goes on
+        """))
+        out, err, rc = tc.run_command([sys.executable, str(script), str(d)], None, str(d), 4)
+        self.assertIsNone(rc)                                                  # the pipe never closed: timed out
+        pids = [self.wait_pid(d / "child.pid"), self.wait_pid(d / "grandchild.pid")]
+        deadline = time.time() + 10
+        while time.time() < deadline and any(trio_train.pid_alive(p) for p in pids):
+            time.sleep(0.2)
+        self.assertEqual([trio_train.pid_alive(p) for p in pids], [False, False], pids)
+
+    def test_stragglers_after_a_normal_exit_are_swept(self):
+        d = Path(tempfile.mkdtemp())
+        self.addCleanup(shutil.rmtree, str(d), True)
+        script = d / "child3.py"
+        script.write_text(textwrap.dedent("""
+            import os, subprocess, sys
+            d = sys.argv[1]
+            subprocess.Popen([sys.executable, "-c", "import os,time,sys; open(sys.argv[1],'w').write(str(os.getpid())); time.sleep(120)",
+                              os.path.join(d, "grandchild.pid")], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+            import time
+            for _ in range(100):                                   # let it start before we exit
+                if os.path.exists(os.path.join(d, "grandchild.pid")) and os.path.getsize(os.path.join(d, "grandchild.pid")):
+                    break
+                time.sleep(0.1)
+            print("done")
+        """))
+        out, err, rc = tc.run_command([sys.executable, str(script), str(d)], None, str(d), 30)
+        self.assertEqual((out.strip(), rc), ("done", 0))
+        pid = self.wait_pid(d / "grandchild.pid")
+        deadline = time.time() + 10
+        while time.time() < deadline and trio_train.pid_alive(pid):
+            time.sleep(0.2)
+        self.assertFalse(trio_train.pid_alive(pid))
 
     def test_no_kill_after_the_child_has_exited(self):
         p = subprocess.Popen([sys.executable, "-c", "pass"])
@@ -389,7 +519,7 @@ class StubCmdInjectionTests(IsolatedCase):
         os.environ["TEAM_CLAUDE_MODEL"] = bad
         text, err = tc.oneshot("claude", "hello", self.tmp, 30)
         self.assertEqual(text, "")
-        self.assertIn("not starting claude", err)
+        self.assertIn("plain model name", err)
         self.check_clean(bad)
         os.environ["TEAM_CODEX_MODEL"] = bad
         text, err = tc.oneshot("codex", "hello", self.tmp, 30)
@@ -443,9 +573,13 @@ class StubCmdInjectionTests(IsolatedCase):
         self.assertFalse(trio_mcp.team_exe().lower().endswith(".cmd"))
 
 
+COMMANDS = ("trio", "agents", "team", "gask", "xask", "cask", "lask", "trio-setup", "trio-train", "trio-mcp",
+            "trio-statusline", "trio-layout", "trio-live")
+
+
 @only_windows
 class ShimTests(IsolatedCase):
-    """install.ps1 and the .cmd launchers it writes."""
+    """install.ps1: real .exe launchers (cmd.exe never parses their arguments); .cmd launchers only as a warned fallback."""
     stubs = ("claude", "grok", "gemini", "codex")
     SHELLS = [p for p in (shutil.which("powershell"), shutil.which("pwsh")) if p]    # full paths: the tests narrow PATH
 
@@ -457,29 +591,71 @@ class ShimTests(IsolatedCase):
             cmd = [shell, "-NoProfile", "-ExecutionPolicy", "Bypass", "-File", str(ROOT / "install.ps1")]
         return subprocess.run(cmd, capture_output=True, text=True, env=env, stdin=subprocess.DEVNULL, timeout=300)
 
-    def test_install_twice_and_the_files(self):
+    def test_install_twice_exe_launchers(self):
         self.assertTrue(self.SHELLS)
         for shell in self.SHELLS:
             bin_dir = self.tmp / ("bin-" + Path(shell).stem)
             for _ in range(2):
                 r = self.install(shell, bin_dir)
                 self.assertEqual(r.returncode, 0, (shell, r.stdout, r.stderr))
+            self.assertIn("launchers: .exe", r.stdout)
+            self.assertNotIn("WARNING", r.stdout)
             self.assertIn("is not on your PATH", r.stdout)
             self.assertIn("SetEnvironmentVariable", r.stdout)
             names = {p.name for p in bin_dir.iterdir()}
             for n in ("agents", "team", "gask", "xask", "cask", "lask", "trio-setup", "trio-train", "trio-mcp",
-                      "trio-statusline", "trio-layout", "trio-live", "trio_common.py", "trio_wt.py"):
+                      "trio-statusline", "trio-layout", "trio-live", "trio_common.py", "trio_wt.py", "trio_mkexe.py"):
                 self.assertIn(n, names, (shell, n))
-            for n in ("trio", "agents", "team", "gask", "xask", "cask", "lask", "trio-setup", "trio-train", "trio-mcp",
-                      "trio-statusline", "trio-layout", "trio-live"):
-                raw = (bin_dir / (n + ".cmd")).read_bytes()
-                self.assertFalse(raw.startswith(b"\xef\xbb\xbf"), n)                 # a BOM breaks the first line
-                raw.decode("ascii")
-                self.assertIn(b"\r\n", raw)
-                self.assertIn(b'"%~dp0', raw)
-                self.assertIn(b" %*\r\n", raw)
-                self.assertTrue(raw.endswith(b"exit /b %ERRORLEVEL%\r\n"))
-            self.assertIn(b"agents", (bin_dir / "trio.cmd").read_bytes())
+            for n in COMMANDS:
+                self.assertIn(n + ".exe", names, (shell, n))
+                self.assertNotIn(n + ".cmd", names, (shell, n))
+                self.assertEqual((bin_dir / (n + ".exe")).read_bytes()[:2], b"MZ", n)           # a real program
+
+    def test_a_stale_cmd_launcher_is_replaced_by_the_exe(self):
+        bin_dir = self.tmp / "bin-stale"
+        r = self.install(self.SHELLS[0], bin_dir, {"TRIO_LAUNCHERS": "cmd"})
+        self.assertTrue((bin_dir / "team.cmd").exists())
+        r = self.install(self.SHELLS[0], bin_dir)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertFalse((bin_dir / "team.cmd").exists())
+        self.assertTrue((bin_dir / "team.exe").exists())
+
+    def test_the_cmd_fallback_is_written_with_a_warning(self):
+        bin_dir = self.tmp / "bin-cmd"
+        r = self.install(self.SHELLS[0], bin_dir, {"TRIO_LAUNCHERS": "cmd"})
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertIn("WARNING", r.stdout)
+        self.assertIn("parses the arguments of a .cmd file a second time", r.stdout)
+        self.assertIn("launchers: .cmd", r.stdout)
+        for n in COMMANDS:
+            raw = (bin_dir / (n + ".cmd")).read_bytes()
+            self.assertFalse(raw.startswith(b"\xef\xbb\xbf"), n)                 # a BOM breaks the first line
+            raw.decode("ascii")
+            self.assertIn(b'"%~dp0', raw)
+            self.assertIn(b" %*\r\n", raw)
+            self.assertTrue(raw.endswith(b"exit /b %ERRORLEVEL%\r\n"))
+            self.assertFalse((bin_dir / (n + ".exe")).exists())
+        self.assertIn(('"%s" "%%~dp0agents" %%*' % sys.executable).encode(), (bin_dir / "trio.cmd").read_bytes())
+        # and the fallback still runs
+        r = subprocess.run([str(bin_dir / "trio.cmd"), "help"], capture_output=True, text=True, env=dict(os.environ), timeout=120)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertIn("several AI agents side by side", r.stdout)
+
+    def test_the_path_line_survives_a_quote_in_the_folder(self):
+        bin_dir = self.tmp / "it's here"
+        r = self.install(self.SHELLS[0], bin_dir)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        line = [l for l in r.stdout.splitlines() if "SetEnvironmentVariable" in l][0]
+        self.assertIn("it''s here;", line)                                        # doubled inside a single-quoted string
+        check = subprocess.run([self.SHELLS[0], "-NoProfile", "-Command",
+                                "$null = [scriptblock]::Create(%s); 'parsed'" % ("'" + line.strip().replace("'", "''") + "'")],
+                               capture_output=True, text=True, timeout=60)
+        self.assertIn("parsed", check.stdout, check.stderr)
+
+    def test_a_bad_python_choice_is_refused(self):
+        r = self.install(self.SHELLS[0], self.tmp / "b3", {"TRIO_PYTHON": "py -3 & calc"})
+        self.assertNotEqual(r.returncode, 0)
+        self.assertFalse((self.tmp / "b3" / "trio.exe").exists())
 
     def test_nothing_outside_the_two_folders_changes(self):
         reg = subprocess.run(["reg", "query", "HKCU\\Environment", "/v", "Path"], capture_output=True, text=True).stdout
@@ -508,7 +684,7 @@ class ShimTests(IsolatedCase):
             r = self.install(shell, bin_dir, env, piped=True)
             self.assertEqual(r.returncode, 0, (shell, r.stdout, r.stderr))
             self.assertIn("updating", r.stdout)
-            self.assertTrue((bin_dir / "trio.cmd").exists())
+            self.assertTrue((bin_dir / "trio.exe").exists())
         self.assertTrue((local / "trio" / "repo" / ".git").exists())
 
     def installed(self, shell=None):
@@ -521,74 +697,187 @@ class ShimTests(IsolatedCase):
     def run_cmd(self, line, stdin=""):
         return subprocess.run(line, capture_output=True, text=True, input=stdin, env=dict(os.environ), timeout=120)
 
-    def test_the_shims_run_the_scripts(self):
+    def test_the_launchers_run_the_scripts(self):
         self.installed()
-        r = self.run_cmd(["trio.cmd", "help"])
+        r = self.run_cmd(["trio.exe", "help"])
         self.assertEqual(r.returncode, 0, r.stderr)
         self.assertIn("several AI agents side by side", r.stdout)
         self.assertIn("[WSL2 only]", r.stdout)
-        r = self.run_cmd(["team.cmd", "-n", "x"])
+        r = self.run_cmd(["team.exe", "-n", "x"])
         self.assertEqual(r.returncode, 0, r.stderr)
         self.assertIn("lead", r.stdout)
-        r = self.run_cmd(["gask.cmd", "where is it"])
+        r = self.run_cmd(["gask.exe", "where is it"])
         self.assertEqual(r.returncode, 0, r.stderr)
         self.assertEqual(r.stdout.strip(), "stub answer from gemini")
-        r = self.run_cmd(["trio.cmd", "doctor"])
+        r = self.run_cmd(["trio.exe", "doctor"])
         self.assertIn("trio doctor", r.stdout)
         self.assertIn("wt ", r.stdout)
 
     def test_the_launcher_command_is_chosen_at_install_time(self):
-        env = dict(os.environ, TRIO_BIN_DIR=str(self.tmp / "b1"))
+        env = dict(os.environ, TRIO_BIN_DIR=str(self.tmp / "b1"), TRIO_LAUNCHERS="cmd")
         env.pop("TRIO_PYTHON", None)
         r = subprocess.run([self.SHELLS[0], "-NoProfile", "-ExecutionPolicy", "Bypass", "-File", str(ROOT / "install.ps1")],
                            capture_output=True, text=True, env=env, stdin=subprocess.DEVNULL, timeout=300)
         self.assertEqual(r.returncode, 0, r.stderr)
-        self.assertIn("(launchers: py -3)", r.stdout)                       # the py launcher when there is one
+        self.assertIn("Python: py -3", r.stdout)                            # the py launcher when there is one
         self.assertIn(b'py -3 "%~dp0agents" %*', (self.tmp / "b1" / "trio.cmd").read_bytes())
-        env["TRIO_PYTHON"] = sys.executable
-        r = subprocess.run([self.SHELLS[0], "-NoProfile", "-ExecutionPolicy", "Bypass", "-File", str(ROOT / "install.ps1")],
-                           capture_output=True, text=True, env=dict(env, TRIO_BIN_DIR=str(self.tmp / "b2")), stdin=subprocess.DEVNULL, timeout=300)
-        self.assertEqual(r.returncode, 0, r.stderr)
-        self.assertIn(('"%s" "%%~dp0agents" %%*' % sys.executable).encode(), (self.tmp / "b2" / "trio.cmd").read_bytes())
-        env["TRIO_PYTHON"] = "py -3 & calc"                                  # not plain words: refused
-        r = subprocess.run([self.SHELLS[0], "-NoProfile", "-ExecutionPolicy", "Bypass", "-File", str(ROOT / "install.ps1")],
-                           capture_output=True, text=True, env=dict(env, TRIO_BIN_DIR=str(self.tmp / "b3")), stdin=subprocess.DEVNULL, timeout=300)
-        self.assertNotEqual(r.returncode, 0)
-        self.assertFalse((self.tmp / "b3" / "trio.cmd").exists())
 
-    def test_exit_code_and_stdin_pass_through_the_shim(self):
+    def test_exit_code_and_stdin_pass_through_the_launcher(self):
         self.installed()
         os.environ["STUB_GEMINI"] = "fail"
-        r = self.run_cmd(["gask.cmd", "q"])
+        r = self.run_cmd(["gask.exe", "q"])
         self.assertEqual(r.returncode, 3, r.stderr)
 
-    def test_arguments_arrive_byte_for_byte(self):
-        """Arguments quoted the way a user types them (or the way Python's subprocess quotes them) reach the script
-        unchanged. NOT covered, and not coverable from inside a .cmd file: %VAR% of an existing variable is
-        expanded by cmd.exe before the launcher runs (see test_percent_variables_are_expanded_by_cmd_itself)."""
+    # ---- the reviewer's inputs, through every caller -------------------------------------------------------
+    def callers(self):
+        git = shutil.which("git")
+        bash = os.path.join(os.path.dirname(git), "bash.exe") if git else None
+        ps = {Path(p).stem: p for p in self.SHELLS}
+        out = {
+            "python-list": lambda prog, arg: dict(args=prog + [arg]),
+            "cmd /c": lambda prog, arg: dict(args='cmd /c "%s"' % " ".join('"%s"' % x for x in prog + [arg])),
+        }
+        for name, exe in ps.items():
+            out[name] = (lambda exe: lambda prog, arg: dict(args=[exe, "-NoProfile", "-Command", "& " + " ".join(
+                "'%s'" % x.replace("'", "''") for x in prog + [arg])]))(exe)
+        if bash and os.path.exists(bash):
+            out["git-bash"] = lambda prog, arg: dict(args=[bash, "-c", '"$@"', "_"] + prog + [arg])
+        return out
+
+    def test_hostile_arguments_through_every_caller(self):
+        import json
         self.installed()
+        marker = self.tmp / "m"
         dump = self.tmp / "stdin"
         os.environ["STUB_STDIN_DUMP"] = str(dump)
-        typed = ["a b", "x&y", "x | y", "a^b", "100%", "!x!", "one (two) three", "\u00fcn\u00ef \u2713", "it's", "a,b;c=d"]
-        for q in typed:                                   # as typed at a prompt: "..." around the argument
-            r = subprocess.run('cmd /c ""%s" "%s""' % (shutil.which("gask.cmd"), q), capture_output=True, input=b"",
-                               env=dict(os.environ), timeout=120)
-            self.assertEqual(r.returncode, 0, (q, r.stderr))
-            self.assertEqual(Path(str(dump) + ".gemini").read_bytes().decode("utf-8"), q + "\n", q)
-        for q in ["a b", 'say "hi"', '"x" | calc', "x & y", "plain", "tail\\"]:      # as Python quotes a list
-            r = subprocess.run(["gask.cmd", q], capture_output=True, input=b"", env=dict(os.environ), timeout=120)
-            self.assertEqual(r.returncode, 0, (q, r.stderr))
-            self.assertEqual(Path(str(dump) + ".gemini").read_bytes().decode("utf-8"), q + "\n", q)
+        probe = self.tmp / "probe.py"
+        probe.write_text("import sys, json; sys.stdout.buffer.write(json.dumps(sys.argv[1:]).encode('utf-8'))\n")
+        hostile = ['x" & echo PWNED > %s & "' % marker, 'q\\" & echo PWNED > %s' % marker, "a^b", "%PATH%", "!x!",
+                   "line1\nline2", 'it\'s "odd" quotes', "a b", "x&y", '"x" | calc', 'say "hi"', "100%", "ünï ✓"]
+        gask = shutil.which("gask.exe")
+        self.assertTrue(gask and gask.lower().endswith("gask.exe"), gask)
+        report = []
+        for cname, build in self.callers().items():
+            for arg in hostile:
+                if marker.exists():
+                    marker.unlink()
+                got = subprocess.run(**build([sys.executable, str(probe)], arg), capture_output=True, env=dict(os.environ), timeout=120)
+                caller_ran_it = marker.exists()                          # the caller's own parsing already executed it
+                if marker.exists():
+                    marker.unlink()
+                delivered = json.loads(got.stdout.decode("utf-8")) if got.stdout[:1] == b"[" else None
+                if os.path.exists(str(dump) + ".gemini"):
+                    os.unlink(str(dump) + ".gemini")
+                r = subprocess.run(**build([gask], arg), capture_output=True, input=b"", env=dict(os.environ), timeout=120)
+                if not caller_ran_it:
+                    self.assertFalse(marker.exists(), "the launcher ran an injected command: %s %r" % (cname, arg))
+                if os.path.exists(str(dump) + ".gemini") and delivered is not None:
+                    received = Path(str(dump) + ".gemini").read_bytes().decode("utf-8")
+                    expected = " ".join(delivered) + "\n"
+                    self.assertEqual(received, expected, (cname, arg))      # the launcher added or changed nothing
+                    if delivered != [arg]:
+                        report.append("%s mangles %r into %r before the launcher is reached" % (cname, arg, delivered))
+                else:
+                    report.append("%s: %r not delivered at all (caller's own parsing)" % (cname, arg))
+                if caller_ran_it:
+                    report.append("%s itself executes the injected command in %r (before any launcher)" % (cname, arg))
+        print("\nCALLER REPORT\n" + "\n".join(sorted(set(report))))
 
-    def test_percent_variables_are_expanded_by_cmd_itself(self):
-        """Documents a limit of every .cmd launcher: cmd.exe replaces %PATH% before the batch file runs, so the
-        script cannot receive that text literally. (An unset %NAME% stays as typed.)"""
-        self.installed()
-        dump = self.tmp / "stdin"
-        os.environ["STUB_STDIN_DUMP"] = str(dump)
-        r = subprocess.run(["gask.cmd", "%TRIO_TEST_VAR%"], capture_output=True, input=b"", env=dict(os.environ, TRIO_TEST_VAR="expanded"))
-        self.assertEqual(Path(str(dump) + ".gemini").read_bytes().decode(), "expanded\n")
+
+@only_windows
+class PlantedProgramTests(IsolatedCase):
+    """A program with a CLI's name sitting in the current folder must never run instead of the real one: bare names
+    are not looked up there (our own PATH walk, NoDefaultCurrentDirectoryInExePath for everything else)."""
+    stubs = ("claude", "grok", "gemini", "codex")
+
+    def setUp(self):
+        super().setUp()
+        self.ollama = FakeOllama(models=("m1:latest",))
+        self.addCleanup(self.ollama.close)
+        os.environ["TEAM_LOCAL_URL"] = self.ollama.url
+        self.repo = self.git_repo("planted")
+        self.marker = self.repo / "PLANTED.txt"
+        for n in ("gemini", "grok", "codex", "claude", "wt", "git", "ollama", "lask", "trio", "python"):
+            (self.repo / (n + ".cmd")).write_text('@echo PLANTED> "%s"\r\n' % self.marker)
+        make_planted_exe(self.repo, "git", self.marker)
+        make_planted_exe(self.repo, "taskkill", self.marker)
+        self.assertTrue(shutil.which("gemini", path=str(self.repo)))            # (the stdlib lookup WOULD find it)
+
+    def clean(self, what):
+        self.assertFalse(self.marker.exists(), "a planted program ran: " + what)
+
+    def test_ask_scripts(self):
+        for script, name in (("gask", "gemini"), ("xask", "grok"), ("cask", "codex")):
+            r = self.run_script(script, "q", cwd=self.repo, stdin="")
+            self.assertEqual(r.returncode, 0, (script, r.stderr))
+            self.assertEqual(r.stdout.strip(), "stub answer from " + name)
+            self.clean(script)
+
+    def test_team_every_lead(self):
+        for lead in ("gemini", "grok", "codex", "claude"):
+            r = self.run_script("team", "-C", str(self.repo), "--kind", "answer", "--lead", lead, "--no-review", "-q",
+                                "--", "hello", cwd=self.repo, stdin="")
+            self.assertEqual(r.returncode, 0, (lead, r.stderr))
+            self.clean("team " + lead)
+        r = self.run_script("team", "--kind", "build", "--lead", "grok", "--no-review", "-q", "--", "x", cwd=self.repo, stdin="")
+        self.assertEqual(r.returncode, 0, r.stderr)                           # (git: worktree)
+        self.clean("team build")
+
+    def test_mcp_tools_and_train(self):
+        import trio_mcp
+        old = os.getcwd()
+        os.chdir(str(self.repo))
+        self.addCleanup(os.chdir, old)
+        for tool in ("ask_gemini", "ask_grok", "ask_codex", "ask_claude"):
+            text, is_err = trio_mcp.call_tool(tool, {"question": "q", "cwd": str(self.repo)})
+            self.assertFalse(is_err, (tool, text))
+            self.clean(tool)
+        r = self.run_script("trio-train", "--tasks", "1", "--dry-run", "--teachers", "grok", cwd=self.repo, stdin="")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.clean("trio train")
+        r = self.run_script("trio-setup", "--check", cwd=self.repo, stdin="")
+        self.clean("trio doctor")
+
+    def test_session_panes_and_wt(self):
+        from helpers import make_wt_stub
+        stub = make_wt_stub(self.stubdir)
+        if stub is None:
+            self.skipTest("no stub wt.exe")
+        self.wtlog = self.tmp / "wt.log"
+        os.environ["WT_LOG"] = str(self.wtlog)
+        os.environ["TRIO_REPOS"] = str(self.tmp)
+        r = subprocess.run([sys.executable, str(BIN / "agents"), "planted"], cwd=str(self.repo), capture_output=True,
+                           text=True, stdin=subprocess.DEVNULL, env=dict(os.environ), timeout=60)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.clean("trio session")
+        tokens = __import__("json").loads(self.wtlog.read_text().splitlines()[0])
+        for cli in ("claude", "grok", "gemini", "codex"):
+            self.assertIn(shutil.which(cli, path=str(self.stubdir)).lower(), [t.lower() for t in tokens], cli)   # absolute path of the real one
+        self.assertFalse(any(t == "claude" or t.lower().startswith(str(self.repo).lower()) and t.endswith(".cmd") for t in tokens))
+
+    def test_the_environment_variable_reaches_children(self):
+        r = subprocess.run([sys.executable, str(BIN / "agents"), "help"], cwd=str(self.repo), capture_output=True, text=True,
+                           stdin=subprocess.DEVNULL, env=dict(os.environ), timeout=60)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        code = "import os, sys; sys.path.insert(0, %r); import trio_common; print(os.environ.get('NoDefaultCurrentDirectoryInExePath'))" % str(BIN)
+        out = subprocess.run([sys.executable, "-c", code], capture_output=True, text=True, env={k: v for k, v in os.environ.items()
+                             if k != "NoDefaultCurrentDirectoryInExePath"}, timeout=60)
+        self.assertEqual(out.stdout.strip(), "1")
 
 
-if __name__ == "__main__":
-    unittest.main()
+def make_planted_exe(folder, name, marker):
+    """A <name>.exe that writes the marker (built with pip's launcher, like the stub wt.exe)."""
+    from helpers import WT_STUB
+    try:
+        from pip._vendor.distlib.scripts import ScriptMaker
+    except Exception:
+        return None
+    mod = "planted_" + name
+    with open(str(Path(folder) / (mod + ".py")), "w", encoding="utf-8", newline="\n") as fh:
+        fh.write("def main():\n    open(%r, 'w').write('PLANTED')\n    return 0\n" % str(marker))
+    sm = ScriptMaker(str(folder), str(folder))
+    sm.variants = {""}
+    sm.clobber = True
+    sm.make("%s = %s:main" % (name, mod))
+    os.environ["PYTHONPATH"] = str(folder) + os.pathsep + os.environ.get("PYTHONPATH", "")
+    return Path(folder) / (name + ".exe")

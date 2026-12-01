@@ -87,6 +87,78 @@ def best_effort_chmod(path, mode):
         pass
 
 
+def harden_env():
+    """Windows: a bare program name must not be looked for in the current folder (a planted gemini.cmd or git.exe
+    would run instead of the real one). This variable is inherited by every child we start, wt included."""
+    if os.name == "nt":
+        os.environ["NoDefaultCurrentDirectoryInExePath"] = "1"
+
+
+harden_env()
+
+
+def _which_windows(name, path=None):
+    """Where a program lives, looked up the safe way on Windows: walk PATH x PATHEXT ourselves; empty, '.',
+    relative entries and the current folder are skipped; the answer is an absolute path (or None)."""
+    name = str(name)
+    if not name:
+        return None
+    if any(c in name for c in "/\\:"):                      # a path was given: only an absolute file counts
+        return os.path.abspath(name) if os.path.isabs(name) and os.path.isfile(name) else None
+    try:
+        cwd = os.path.normcase(os.path.realpath(os.getcwd()))
+    except OSError:
+        cwd = None
+    exts = [e for e in (os.environ.get("PATHEXT") or ".COM;.EXE;.BAT;.CMD").split(";") if e]
+    if os.name != "nt":                                       # (only reachable in tests that switch is_windows on)
+        exts.append("")
+    has_ext = os.path.splitext(name)[1].upper() in [e.upper() for e in exts] and os.path.splitext(name)[1] != ""
+    names = ([name] if has_ext else []) + [name + e for e in exts]
+    for entry in (os.environ.get("PATH", "") if path is None else path).split(os.pathsep):
+        entry = entry.strip().strip('"')
+        if not entry or entry == "." or not os.path.isabs(entry):
+            continue
+        if os.name == "nt" and not os.path.splitdrive(entry)[0]:
+            continue                                          # "\\x" is relative to the current drive
+        try:
+            if cwd is not None and os.path.normcase(os.path.realpath(entry)) == cwd:
+                continue
+        except OSError:
+            continue
+        for n in names:
+            p = os.path.join(entry, n)
+            if os.path.isfile(p) and (os.name == "nt" or os.access(p, os.X_OK)):
+                return os.path.abspath(p)
+    return None
+
+
+def which(name, path=None):
+    """The one program lookup in trio. POSIX: shutil.which, unchanged. Windows: _which_windows."""
+    if is_windows():
+        return _which_windows(name, path)
+    return shutil.which(name) if path is None else shutil.which(name, path=path)
+
+
+def git_cmd():
+    """The git program as an argv head. On Windows an absolute path (never a bare name), or a path that cannot
+    start when git is not installed."""
+    if is_windows():
+        return [which("git") or os.path.join(os.environ.get("SystemRoot", "C:\\Windows"), "trio-git-not-installed.exe")]
+    return ["git"]
+
+
+MODEL_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9._:/\\ ~-]*\Z")
+
+
+def checked_model(value, what):
+    """A model name from the environment, or UserError: it must start with a letter or digit (an option such as
+    --yolo is not a model) and use plain characters only. Every platform."""
+    if value is None or not MODEL_RE.match(str(value)):
+        raise UserError("%s=%s is not a plain model name (it must start with a letter or digit and use letters, digits "
+                        "and . _ : / \\ - ~ and spaces only)" % (what, repr(str(value))[:60]))
+    return str(value)
+
+
 def pathsep_split(value):
     """Split a list of folders: ':' on POSIX, ';' on Windows (a drive letter contains a colon)."""
     return [p.strip() for p in str(value or "").split(os.pathsep) if p.strip()]
@@ -188,7 +260,7 @@ def live_begin(agent, title):
     """Announce a background call. Returns the log file to append to, or "" outside a trio session."""
     if not os.environ.get("TMUX_PANE") or not title:
         return ""
-    exe = shutil.which("trio-live") or str(Path(__file__).resolve().parent / "trio-live")
+    exe = which("trio-live") or str(Path(__file__).resolve().parent / "trio-live")
     if not os.path.exists(exe):
         return ""
     first = next((l.strip() for l in str(title).splitlines() if l.strip()), "")
@@ -203,7 +275,7 @@ def live_begin(agent, title):
 def live_finish(agent, log, text="", error=""):
     if not log:
         return
-    exe = shutil.which("trio-live") or str(Path(__file__).resolve().parent / "trio-live")
+    exe = which("trio-live") or str(Path(__file__).resolve().parent / "trio-live")
     try:
         with open(log, "a", encoding="utf-8") as f:
             f.write((text or error or "").rstrip() + "\n")
@@ -229,7 +301,7 @@ def script_help(path, first=2, last=6):
 def live_start(agent, title):
     """Inside a trio session, ask trio-live to show this call in the agent's pane. Returns the log file to
     append output to, or "" (not in a session, trio-live not on PATH, or the view is switched off)."""
-    exe = shutil.which("trio-live") if os.environ.get("TMUX_PANE") else None
+    exe = which("trio-live") if os.environ.get("TMUX_PANE") else None
     if not exe:
         return ""
     try:
@@ -242,7 +314,7 @@ def live_start(agent, title):
 
 
 def live_end(agent, rc):
-    exe = shutil.which("trio-live")
+    exe = which("trio-live")
     if exe:
         try:
             subprocess.run([sys.executable, exe, "end", agent, str(os.getpid()), str(rc)],
@@ -415,7 +487,7 @@ def run_tee(cmd, stdin_data=None, stdout_files=None, stderr_files=None):
     """Run cmd; copy its stdout to every binary file in stdout_files (None = discard) and its stderr to every
     file in stderr_files, as the output arrives. stdin_data (bytes) is fed to it; None leaves stdin alone.
     Returns its exit code, or 127 when the command is not installed."""
-    exe = shutil.which(cmd[0])
+    exe = which(cmd[0])
     if not exe:
         sys.stderr.write("%s: command not found\n" % cmd[0])
         return 127
@@ -514,7 +586,7 @@ def getcwd():
 def project_root(cwd=None):
     cwd = Path(cwd or getcwd()).resolve()
     try:
-        r = subprocess.run(["git", "-C", str(cwd), "rev-parse", "--show-toplevel"],
+        r = subprocess.run(git_cmd() + ["-C", str(cwd), "rev-parse", "--show-toplevel"],
                            capture_output=True, encoding="utf-8", errors="replace", timeout=10, stdin=subprocess.DEVNULL)
         if r.returncode == 0 and r.stdout.strip():
             return Path(r.stdout.strip()).resolve()
@@ -525,7 +597,7 @@ def project_root(cwd=None):
 
 def is_git_repo(cwd):
     try:
-        r = subprocess.run(["git", "-C", str(cwd), "rev-parse", "--is-inside-work-tree"],
+        r = subprocess.run(git_cmd() + ["-C", str(cwd), "rev-parse", "--is-inside-work-tree"],
                            capture_output=True, encoding="utf-8", errors="replace", timeout=10, stdin=subprocess.DEVNULL)
         return r.returncode == 0
     except (OSError, subprocess.SubprocessError):
@@ -832,7 +904,7 @@ BINARY_EXT = {".png", ".jpg", ".jpeg", ".gif", ".webp", ".ico", ".pdf", ".zip", 
 def shareable_files(root):
     """Tracked or untracked-but-not-ignored text files, minus secret-looking and binary ones."""
     def ls(*a):
-        r = subprocess.run(["git", "-C", str(root), "ls-files", "-z", *a], capture_output=True,
+        r = subprocess.run(git_cmd() + ["-C", str(root), "ls-files", "-z", *a], capture_output=True,
                            encoding="utf-8", errors="replace", timeout=30, stdin=subprocess.DEVNULL)
         return [x for x in r.stdout.split("\0") if x] if r.returncode == 0 else []
     ignored = set(ls("-c", "-i", "--exclude-standard"))
@@ -883,7 +955,9 @@ def launch_argv(cmd):
     cmd = [str(c) for c in cmd]
     if not is_windows():
         return cmd
-    exe = shutil.which(cmd[0]) or cmd[0]
+    exe = which(cmd[0])
+    if not exe:
+        raise UserError("%s is not installed (or not on PATH)" % cmd[0])
     if is_batch(exe):
         check_batch_args(exe, cmd[1:])
     return [exe] + cmd[1:]
@@ -898,6 +972,81 @@ def _new_group_kwargs():
 def _taskkill():
     root = os.environ.get("SystemRoot") or os.environ.get("windir") or r"C:\Windows"
     return os.path.join(root, "System32", "taskkill.exe")
+
+
+class _Job:
+    """A Windows job object. Everything the child starts joins it, so ending the job ends the whole tree even after
+    the child itself has exited (taskkill /T on a PID cannot reach a grandchild whose parent is gone).
+    KILL_ON_JOB_CLOSE: closing the handle also ends any straggler, like the process-group sweep on POSIX.
+    If a job cannot be made or joined, `ok` is False and callers use kill_tree (taskkill by PID)."""
+
+    def __init__(self):
+        self.h = None
+        self.ok = False
+        try:
+            import ctypes
+            from ctypes import wintypes
+            k = ctypes.windll.kernel32
+            k.CreateJobObjectW.restype = wintypes.HANDLE
+            k.CreateJobObjectW.argtypes = [ctypes.c_void_p, wintypes.LPCWSTR]
+            k.SetInformationJobObject.argtypes = [wintypes.HANDLE, ctypes.c_int, ctypes.c_void_p, wintypes.DWORD]
+            k.AssignProcessToJobObject.argtypes = [wintypes.HANDLE, wintypes.HANDLE]
+            k.TerminateJobObject.argtypes = [wintypes.HANDLE, ctypes.c_uint]
+            k.CloseHandle.argtypes = [wintypes.HANDLE]
+
+            class Basic(ctypes.Structure):
+                _fields_ = [("PerProcessUserTimeLimit", ctypes.c_int64), ("PerJobUserTimeLimit", ctypes.c_int64),
+                            ("LimitFlags", wintypes.DWORD), ("MinimumWorkingSetSize", ctypes.c_size_t),
+                            ("MaximumWorkingSetSize", ctypes.c_size_t), ("ActiveProcessLimit", wintypes.DWORD),
+                            ("Affinity", ctypes.c_size_t), ("PriorityClass", wintypes.DWORD),
+                            ("SchedulingClass", wintypes.DWORD)]
+
+            class IoCounters(ctypes.Structure):
+                _fields_ = [(n, ctypes.c_uint64) for n in ("ReadOperationCount", "WriteOperationCount",
+                                                           "OtherOperationCount", "ReadTransferCount",
+                                                           "WriteTransferCount", "OtherTransferCount")]
+
+            class Extended(ctypes.Structure):
+                _fields_ = [("Basic", Basic), ("Io", IoCounters), ("ProcessMemoryLimit", ctypes.c_size_t),
+                            ("JobMemoryLimit", ctypes.c_size_t), ("PeakProcessMemoryUsed", ctypes.c_size_t),
+                            ("PeakJobMemoryUsed", ctypes.c_size_t)]
+            self._k = k
+            h = k.CreateJobObjectW(None, None)
+            if not h:
+                return
+            info = Extended()
+            info.Basic.LimitFlags = 0x2000            # JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE
+            if not k.SetInformationJobObject(h, 9, ctypes.byref(info), ctypes.sizeof(info)):   # ...ExtendedLimitInformation
+                k.CloseHandle(h)
+                return
+            self.h = h
+        except Exception:
+            self.h = None
+
+    def assign(self, p):
+        if self.h is None:
+            return False
+        try:
+            from ctypes import wintypes
+            self.ok = bool(self._k.AssignProcessToJobObject(self.h, wintypes.HANDLE(int(p._handle))))
+        except Exception:
+            self.ok = False
+        return self.ok
+
+    def terminate(self):
+        if self.h is not None and self.ok:
+            try:
+                self._k.TerminateJobObject(self.h, 1)
+            except Exception:
+                pass
+
+    def close(self):
+        if self.h is not None:
+            try:
+                self._k.CloseHandle(self.h)          # KILL_ON_JOB_CLOSE ends whatever is left in the job
+            except Exception:
+                pass
+            self.h = None
 
 
 def kill_tree(p):
@@ -942,6 +1091,15 @@ def run_command(cmd, stdin_text, cwd, timeout, extra_env=None):
     except OSError as ex:
         return "", f"could not start {cmd[0]}: {ex}", 127
     data = stdin_text.encode("utf-8", "replace") if (win and stdin_text is not None) else stdin_text
+    job = _Job() if win else None
+    if job is not None:
+        job.assign(p)
+
+    def stop_all():
+        """Timeout or Ctrl-C: end the child and everything it started."""
+        if job is not None and job.ok:
+            job.terminate()
+        _kill_group(p)           # Windows: taskkill /T by PID while the child still runs; POSIX: killpg
 
     def done(out, err):
         if win:
@@ -951,20 +1109,25 @@ def run_command(cmd, stdin_text, cwd, timeout, extra_env=None):
     try:
         out, err = p.communicate(data, timeout=timeout)
     except subprocess.TimeoutExpired:
-        _kill_group(p)
+        stop_all()
         try:
             p.communicate(timeout=5)
         except Exception:
             pass
+        if job is not None:
+            job.close()
         return "", f"timed out after {timeout:g}s", None
     except BrokenPipeError:
         out, err = "", "child closed its input early"
     except KeyboardInterrupt:
         if win:
-            kill_tree(p)
+            stop_all()
+            job.close()
         raise
     if not win:
-        _kill_group(p)   # sweep any stragglers that outlived the CLI (not on Windows: the PID may be reused)
+        _kill_group(p)   # sweep any stragglers that outlived the CLI
+    else:
+        job.close()      # Windows: closing the job ends stragglers (no PID is ever signalled after exit)
     out, err = done(out, err)
     return out, err, p.returncode
 
@@ -988,7 +1151,7 @@ def _oneshot(agent, prompt, cwd, timeout):
 def _oneshot_inner(agent, prompt, cwd, timeout):
     if agent not in CLOUD_CLIS:
         return "", f"unknown agent {agent}"
-    if shutil.which(agent) is None:
+    if which(agent) is None:
         return "", f"{agent} is not installed"
     cwd = str(cwd) if cwd else None
     tmp = None
@@ -1009,7 +1172,7 @@ def _oneshot_inner(agent, prompt, cwd, timeout):
             best_effort_chmod(tmp, 0o600)
             cmd = ["codex", "exec", "-s", "read-only", "--skip-git-repo-check", "--ephemeral", "-o", tmp]
             if env("TEAM_CODEX_MODEL"):
-                cmd += ["-m", env("TEAM_CODEX_MODEL")]
+                cmd += ["-m", checked_model(env("TEAM_CODEX_MODEL"), "TEAM_CODEX_MODEL")]
             cmd.append("-")                       # prompt on stdin; the answer is read from the -o file
             out, err, rc = run_command(cmd, prompt, cwd, timeout)
             try:
@@ -1018,7 +1181,7 @@ def _oneshot_inner(agent, prompt, cwd, timeout):
                 out = ""
         else:
             cmd = ["claude", "--print", "--output-format", "text", "--model",
-                   env("TEAM_CLAUDE_MODEL", "sonnet"), "--permission-mode", "plan"]
+                   checked_model(env("TEAM_CLAUDE_MODEL", "sonnet"), "TEAM_CLAUDE_MODEL"), "--permission-mode", "plan"]
             out, err, rc = run_command(cmd, prompt, cwd, timeout)
     finally:
         if tmp:
@@ -1098,5 +1261,5 @@ def install_hint(name):
 
 
 def detect():
-    tools = {n: shutil.which(n) for n in ("claude", "grok", "gemini", "codex", "ollama", "tmux", "wt", "git")}
+    tools = {n: which(n) for n in ("claude", "grok", "gemini", "codex", "ollama", "tmux", "wt", "git")}
     return {"tools": tools, "models": local_models()}

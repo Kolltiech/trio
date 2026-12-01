@@ -53,43 +53,46 @@ def safe_words(command):
     return words
 
 
-def shell_pane(words):
+def shell_pane(words, shell="cmd"):
     """The pane's program: `cmd /k <words>` keeps the pane open as a shell when the program exits;
-    no words = the default profile's own shell."""
-    return ["cmd", "/k"] + list(words) if words else []
+    no words = the default profile's own shell. `shell` is cmd.exe by its absolute path when it is known."""
+    return [shell, "/k"] + list(words) if words else []
 
 
-def _pane(kind, directory, title, words, extra=()):
+def _pane(kind, directory, title, words, extra=(), shell="cmd"):
     return [kind] + list(extra) + ["-d", directory, "--title", pane_title(title), "--suppressApplicationTitle"] \
-        + shell_pane(words)
+        + shell_pane(words, shell)
 
 
-def build(directory, window_title, panes, have_codex):
+def build(directory, window_title, panes, have_codex, shell="cmd"):
     """Everything after `wt`. `panes` maps role -> (label, words); words [] = a plain shell. The layout:
     Claude on the left half, the others stacked on the right (with Codex: Grok over Codex, Gemini over the local
     model, in two columns), the TEAM strip across the bottom, the window title on the TEAM pane (it has focus)."""
     d = check_dir(directory)
 
+    def mk(kind, directory, title, words, extra=()):               # every pane uses the same cmd.exe
+        return _pane(kind, directory, title, words, extra, shell)
+
     def p(role):
         return panes.get(role, ("", []))
 
     cmds = [
-        ["-w", "new"] + _pane("new-tab", d, p("claude")[0], p("claude")[1]),
-        _pane("split-pane", d, window_title, p("team")[1], ["-H", "-s", TEAM_ROWS_FRACTION]),
+        ["-w", "new"] + mk("new-tab", d, p("claude")[0], p("claude")[1]),
+        mk("split-pane", d, window_title, p("team")[1], ["-H", "-s", TEAM_ROWS_FRACTION]),
         ["move-focus", "up"],
-        _pane("split-pane", d, p("grok")[0], p("grok")[1], ["-V", "-s", "0.5"]),
+        mk("split-pane", d, p("grok")[0], p("grok")[1], ["-V", "-s", "0.5"]),
     ]
     if have_codex:
         cmds += [
-            _pane("split-pane", d, p("gemini")[0], p("gemini")[1], ["-V", "-s", "0.5"]),
-            _pane("split-pane", d, p("local")[0], p("local")[1], ["-H", "-s", "0.5"]),
+            mk("split-pane", d, p("gemini")[0], p("gemini")[1], ["-V", "-s", "0.5"]),
+            mk("split-pane", d, p("local")[0], p("local")[1], ["-H", "-s", "0.5"]),
             ["move-focus", "left"],
-            _pane("split-pane", d, p("codex")[0], p("codex")[1], ["-H", "-s", "0.5"]),
+            mk("split-pane", d, p("codex")[0], p("codex")[1], ["-H", "-s", "0.5"]),
         ]
     else:
         cmds += [
-            _pane("split-pane", d, p("gemini")[0], p("gemini")[1], ["-H", "-s", "0.67"]),
-            _pane("split-pane", d, p("local")[0], p("local")[1], ["-H", "-s", "0.5"]),
+            mk("split-pane", d, p("gemini")[0], p("gemini")[1], ["-H", "-s", "0.67"]),
+            mk("split-pane", d, p("local")[0], p("local")[1], ["-H", "-s", "0.5"]),
         ]
     cmds.append(["move-focus", "down"])          # back to the TEAM strip
     out = []

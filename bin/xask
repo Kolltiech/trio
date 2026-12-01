@@ -20,14 +20,14 @@ def main(argv):
         return 0
     args = ["grok", "--permission-mode", "plan", "--output-format", "plain"]
     if os.environ.get("XASK_MODEL"):
-        args += ["-m", os.environ["XASK_MODEL"]]
+        args += ["-m", tc.checked_model(os.environ["XASK_MODEL"], "XASK_MODEL")]
     prompt = " ".join(argv)
     # inside a trio session, show this call in the Grok pane (see trio-live)
     live = tc.live_start("grok", prompt)
 
     def run(a):
         if not live:
-            exe = shutil.which("grok")
+            exe = tc.which("grok")
             if not exe:
                 sys.stderr.write("xask: grok is not installed\n")
                 return 127
@@ -40,7 +40,7 @@ def main(argv):
         return rc
 
     # a .cmd shim would let cmd.exe parse the question, so on Windows it always goes in a file
-    if not tc.isatty(0) or tc.is_batch(shutil.which("grok") or ""):
+    if not tc.isatty(0) or tc.is_batch(tc.which("grok") or ""):
         # piped input can exceed the argv limit, so hand the whole prompt over as a file
         try:
             sys.stdin.reconfigure(errors="surrogateescape")

@@ -71,7 +71,10 @@ not on your PATH. Running it again updates.
 
 ## Windows
 
-trio runs natively on Windows 10 and 11 (PowerShell or `cmd`, no WSL), and also inside WSL2 exactly as on Linux.
+trio runs natively on Windows (PowerShell or `cmd`, no WSL), and also inside WSL2 exactly as on Linux. **What was tested:**
+every push runs the whole suite on a Windows Server runner (GitHub's `windows-latest`, Python 3.9 and 3.13, Windows PowerShell
+5.1 and PowerShell 7) against stub agent CLIs, and again inside WSL2 Ubuntu. Nobody has yet run it on a Windows 10 or 11
+desktop, with the real npm-installed agent CLIs, or in a real Windows Terminal window.
 
 **Install (native).** You need Python 3.9 or newer (the `py` launcher or `python`), git, and
 [Windows Terminal](https://aka.ms/terminal) (Microsoft Store) for sessions:
@@ -83,16 +86,23 @@ trio
 ```
 
 or from a checkout: `git clone https://github.com/Kolltiech/trio; cd trio; .\install.ps1`. Scripts go to
-`%USERPROFILE%\.local\bin` (set `TRIO_BIN_DIR` to change it), each command gets a small `.cmd` launcher
-(`trio.cmd`, `team.cmd`, `gask.cmd` ...), and the installer prints the one command that adds the folder to your PATH
-and leaves running it to you. It changes nothing else (no registry, no PATH edit). Running it again updates.
+`%USERPROFILE%\.local\bin` (set `TRIO_BIN_DIR` to change it). Each command (`trio`, `team`, `gask` ...) gets a real `.exe`
+launcher built from the script launcher that pip ships with your Python, so `cmd.exe` never parses what you pass. The
+installer prints the one command that adds the folder to your PATH and leaves running it to you; it changes nothing else
+(no registry, no PATH edit). Running it again updates. `TRIO_PYTHON` picks the Python the launchers use (a full path or plain
+words such as `py -3.12`).
+
+**Security limit if no `.exe` can be made.** If your Python has no pip (or `TRIO_LAUNCHERS=cmd` is set) the installer
+writes `.cmd` launchers instead and prints a warning. `cmd.exe` parses a `.cmd` file's arguments, and an argument with a
+stray quote such as `x" & echo hi & "` runs the part after it as a command. Then do not hand text you do not control to
+`trio`, `team`, `gask`, `xask` or `cask`, or run the scripts directly: `py -3 %USERPROFILE%\.local\bin\team ...`.
 
 **What works natively.** `trio setup`, `trio doctor`, `trio train`, `trio mcp` / `trio-mcp`, `trio help`, `team`, `gask`,
-`xask`, `cask`, `lask`, `trio-statusline` (the CLIs run as the `.cmd` shims npm installs), and **sessions in
-Windows Terminal**: `trio`, `trio <name>`, `trio <path>`, `trio -w` open one new window with Claude on the left, the
-other agents stacked on the right (Grok over Codex, Gemini over the local model when Codex is installed) and the TEAM
-strip along the bottom; a pane whose CLI is missing is a plain shell, and every pane stays open as a shell when its
-agent exits. `trio project` outside a session opens the picker and starts a session.
+`xask`, `cask`, `lask`, `trio-statusline`, and **sessions in Windows Terminal**: `trio`, `trio <name>`, `trio <path>`,
+`trio -w` open one new window with Claude on the left, the other agents stacked on the right (Grok over Codex, Gemini over
+the local model when Codex is installed) and the TEAM strip along the bottom; a pane whose CLI is missing is a plain shell,
+and every pane stays open as a shell when its agent exits. `trio project` outside a session opens the picker and starts a
+session.
 
 **What needs WSL2.** Everything that is built on tmux says so in one sentence and exits: `trio resume`, `close`,
 `rename`, `layout`, `swap`, `save`, `live`, switching project inside a session (a new window opens instead), the live
@@ -104,26 +114,26 @@ on Windows yet, because the command they would run cannot be checked there.
 - The native session layout has been checked by tests of the generated `wt` command (exact arguments, against
   Windows Terminal's documented command-line syntax), **not on a real screen**: no Windows Terminal window could be
   opened where this was built or in CI. If a pane lands in the wrong place on your machine, please report it.
-- The agent CLIs on Windows are `.cmd` files, and `cmd.exe` parses the command line of a `.cmd` file a second time.
+- The agent CLIs on Windows are usually `.cmd` files, and `cmd.exe` parses the command line of a `.cmd` file a second time.
   So trio never puts your question, task, folder or project name in the arguments of one: they travel on stdin or in
   a temp file, and the few values that must be arguments (a model name, a temp path) may only use letters, digits and
-  `. _ : / \ - ~` and spaces, otherwise trio refuses them. A folder whose path contains `;` cannot be opened in a
-  session (Windows Terminal reads it as a command separator).
-- The same applies one level up: `cmd.exe` expands `%NAME%` and splits on an unquoted `&`, `|` or `^` *before* a `.cmd`
-  launcher (ours or any) runs, so quote such arguments (`team "fix a & b"`), and a program calling `team.cmd` should run
-  `py -3 %USERPROFILE%\.local\bin\team` instead.
+  `. _ : / \ - ~` and spaces (a model name must also start with a letter or digit, on every platform), otherwise trio
+  refuses them. A folder whose path contains `;` cannot be opened in a session (Windows Terminal reads it as a command
+  separator).
+- Programs are found by walking `PATH` ourselves and are used by absolute path: a file named `gemini.cmd` or `git.exe` in the
+  folder you are standing in is never run instead of the real one. A pane whose program path has spaces or other special
+  characters (for example `C:\Users\Jo Smith\...`) cannot be given to Windows Terminal safely, so that pane is a plain shell and
+  trio says so; install the CLI where the path is plain to get it back.
 - A Windows user name with letters outside A-Z (for example `C:\Users\Zoë`) makes the temp folder unusable for the
   few values that must be arguments of a `.cmd` program, so `xask`, `cask` and a Grok or Codex lead in `team` refuse with a
   plain message; set `TEMP` to a plain folder such as `C:\Temp` to avoid it.
-- `install.ps1` takes `TRIO_PYTHON` (a full path, or plain words such as `py -3.12`) to choose the Python the launchers run.
 - Lists of folders (`TRIO_REPOS`, `TRIO_MCP_ROOTS`) are separated by `;` on Windows, `:` elsewhere.
 - Settings and lessons live under `%USERPROFILE%\.config\trio`, `%USERPROFILE%\.local\share\trio` and `%USERPROFILE%\.team`
   (the `XDG_*` variables still win); files written by a Windows editor (CRLF, BOM) are read fine.
 
 **Inside WSL2 instead** (what worked before native support): in an administrator PowerShell run `wsl --install -d Ubuntu`,
 open Ubuntu, `sudo apt update && sudo apt install -y tmux git python3 curl`, install the CLIs inside Ubuntu, then the Linux
-installer. Keep repos on the Linux side (`~/code`, not `/mnt/c/...`). CI runs the whole suite both ways: inside WSL2
-Ubuntu, and natively on a Windows runner.
+installer. Keep repos on the Linux side (`~/code`, not `/mnt/c/...`).
 
 ## Commands
 
@@ -367,7 +377,7 @@ the agents running, `Ctrl-b 1` shows the `auto` window. Mouse click and scroll w
 
 ## Uninstall
 
-On Windows delete the same names with `.cmd` added (and `trio_*.py`) from `%USERPROFILE%\.local\bin` (or your `TRIO_BIN_DIR`), plus
+On Windows delete the same names with `.exe` (or `.cmd`) added (and `trio_*.py`) from `%USERPROFILE%\.local\bin` (or your `TRIO_BIN_DIR`), plus
 `%LOCALAPPDATA%\trio` (the clone made by the piped installer) and the settings folders listed below under `%USERPROFILE%`.
 Elsewhere, remove the scripts from your bin folder (`agents trio team gask xask cask lask trio-setup trio-train
 trio-mcp trio-statusline trio-layout trio-live` and the `trio_*.py` files), then `~/.config/trio`,

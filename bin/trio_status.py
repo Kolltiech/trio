@@ -52,10 +52,13 @@ def config_path(cli):
 
 def statusline_command():
     here = Path(__file__).resolve().parent / "trio-statusline"
-    if tc.is_windows():                       # a program Windows can start: the .cmd shim next to the script
-        shim = here.with_name("trio-statusline.cmd")
-        return str(shim) if shim.exists() else "trio-statusline.cmd"
-    return str(here) if here.exists() else (shutil.which("trio-statusline") or "trio-statusline")
+    if tc.is_windows():                       # a program Windows can start: the launcher next to the script (.exe, else .cmd)
+        for ext in (".exe", ".cmd"):
+            shim = here.with_name("trio-statusline" + ext)
+            if shim.exists():
+                return str(shim)
+        return str(here.with_name("trio-statusline.exe"))
+    return str(here) if here.exists() else (tc.which("trio-statusline") or "trio-statusline")
 
 
 def backup(path):
@@ -216,7 +219,7 @@ HANDLERS = {"claude": _claude, "grok": _grok, "codex": _codex, "gemini": _gemini
 
 def status_for(cli, apply=False):
     """-> (state, detail). state: on | off | enabled | left alone | not installed."""
-    if shutil.which(cli) is None:
+    if tc.which(cli) is None:
         return "not installed", ""
     if windows_unsupported(cli):
         return "not supported", "on Windows"

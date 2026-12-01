@@ -19,6 +19,18 @@ import subprocess
 import sys
 
 
+def _git():
+    """git by absolute path on Windows (a bare name would also be looked for in the current folder)."""
+    if os.name == "nt":
+        try:
+            sys.path.insert(0, os.path.dirname(os.path.realpath(__file__)))
+            import trio_common
+            return trio_common.git_cmd()
+        except Exception:
+            return [os.path.join(os.environ.get("SystemRoot", "C:\\Windows"), "trio-git-not-installed.exe")]
+    return ["git"]
+
+
 def num(value):
     try:
         f = float(value)
@@ -117,7 +129,7 @@ def main():
     if not branch and cwd:
         try:
             out = subprocess.run(
-                ["git", "--no-optional-locks", "-C", str(cwd), "rev-parse", "--abbrev-ref", "HEAD"],
+                _git() + ["--no-optional-locks", "-C", str(cwd), "rev-parse", "--abbrev-ref", "HEAD"],
                 capture_output=True, text=True, timeout=2, stdin=subprocess.DEVNULL,
             )
             branch = out.stdout.strip() if out.returncode == 0 else ""

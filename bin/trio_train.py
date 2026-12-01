@@ -487,7 +487,7 @@ def release_lock():
 def default_teachers(arg=None):
     wanted = [x.strip() for x in (arg or os.environ.get("TRIO_TEACHERS", "")).split(",") if x.strip()]
     wanted = [w for w in wanted if w in tc.CLOUD_CLIS] or list(tc.TEACHER_ORDER)
-    return [w for w in wanted if shutil.which(w)]
+    return [w for w in wanted if tc.which(w)]
 
 
 def auto_ready(root):

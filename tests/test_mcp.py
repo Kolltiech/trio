@@ -3,7 +3,7 @@ import os
 import subprocess
 import sys
 import unittest
-from helpers import IsolatedCase, FakeOllama, BIN
+from helpers import IsolatedCase, FakeOllama, BIN, make_custom_stub
 
 import trio_mcp
 
@@ -87,7 +87,7 @@ class McpTests(IsolatedCase):
             self.assertEqual(json.loads(line)["jsonrpc"], "2.0")
 
     def test_missing_cli_is_not_listed_and_reports_clearly(self):
-        (self.stubdir / "grok").unlink()
+        self.remove_stub("grok")
         c = self.client()
         names = {t["name"] for t in c.rpc("tools/list")["result"]["tools"]}
         self.assertNotIn("ask_grok", names)
@@ -130,17 +130,20 @@ class McpTests(IsolatedCase):
         outside = self.tmp.parent                                   # the folder above the start dir
         text, err = trio_mcp.call_tool("ask_claude", {"question": "q", "cwd": str(inside)})
         self.assertFalse(err, text)
-        for bad in (str(outside), "/", str(inside) + "/../..", os.path.expanduser("~")):
+        for bad in (str(outside), os.path.abspath(os.sep), str(inside) + os.sep + os.pardir + os.sep + os.pardir, os.path.expanduser("~")):
             text, err = trio_mcp.call_tool("ask_claude", {"question": "q", "cwd": bad})
             self.assertTrue(err, bad)
             self.assertIn("outside the folders", text)
-        link = self.tmp / "escape"
-        link.symlink_to("/")                                         # symlink pointing out
-        text, err = trio_mcp.call_tool("ask_claude", {"question": "q", "cwd": str(link)})
-        self.assertTrue(err)
-        self.assertIn("outside the folders", text)
-        os.environ["TRIO_MCP_ROOTS"] = "/usr"                        # explicitly allowed extra root
-        text, err = trio_mcp.call_tool("ask_claude", {"question": "q", "cwd": "/usr/bin"})
+        if os.name != "nt":                                          # (creating a symlink needs a privilege on Windows)
+            link = self.tmp / "escape"
+            link.symlink_to("/")                                     # symlink pointing out
+            text, err = trio_mcp.call_tool("ask_claude", {"question": "q", "cwd": str(link)})
+            self.assertTrue(err)
+            self.assertIn("outside the folders", text)
+        extra_root, extra_dir = ("/usr", "/usr/bin") if os.name != "nt" else (
+            os.environ["SystemRoot"], os.path.join(os.environ["SystemRoot"], "System32"))
+        os.environ["TRIO_MCP_ROOTS"] = extra_root                    # explicitly allowed extra root
+        text, err = trio_mcp.call_tool("ask_claude", {"question": "q", "cwd": extra_dir})
         self.assertFalse(err, text)
         os.environ["TRIO_REPOS"] = str(outside)
         text, err = trio_mcp.call_tool("ask_claude", {"question": "q", "cwd": str(outside)})
@@ -148,7 +151,7 @@ class McpTests(IsolatedCase):
 
     def test_start_folder_of_home_or_root_is_too_broad_unless_listed(self):
         del os.environ["TRIO_MCP_ROOTS"]
-        for broad in ("/", os.path.expanduser("~")):
+        for broad in (os.path.abspath(os.sep), os.path.expanduser("~")):
             trio_mcp.START_DIR = broad
             text, err = trio_mcp.call_tool("ask_claude", {"question": "q"})
             self.assertTrue(err, broad)
@@ -168,8 +171,7 @@ class McpTests(IsolatedCase):
         self.assertEqual(c.rpc("tools/call", {"name": ["x"], "arguments": {}})["error"]["code"], -32602)
 
     def test_output_cap_applies_through_tools_call(self):
-        (self.stubdir / "gemini").write_text('#!/bin/sh\ncat >/dev/null\nhead -c 300000 /dev/zero | tr "\\0" "a"\n')
-        (self.stubdir / "gemini").chmod(0o755)
+        make_custom_stub(self.stubdir, "gemini", "import sys; sys.stdin.read(); sys.stdout.write('a' * 300000)")
         text, err = trio_mcp.call_tool("ask_gemini", {"question": "q"})
         self.assertFalse(err)
         self.assertLess(len(text), 100_500)

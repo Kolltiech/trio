@@ -246,6 +246,7 @@ class OutboundGuardTests(IsolatedCase):
         self.assertEqual(set(marks), {"NOTICE_BEFORE_CALL=1"})        # every cloud call came after the notice
 
 
+@unittest.skipIf(os.name == "nt", "POSIX file modes (0600/0700) do not exist on Windows; modes are best effort there and must not raise (test_windows.py)")
 class PermissionTests(IsolatedCase):
     def test_log_and_lessons_are_private(self):
         repo = self.git_repo()
@@ -335,7 +336,7 @@ class TrainRunTests(TrainBase):
         self.assertEqual([x["score"] for x in g], [6.0, None])      # one good grade, then dropped (not called again)
 
     def test_missing_and_garbage_teachers_are_dropped_fails_only_if_none(self):
-        (self.stubdir / "claude").unlink()
+        self.remove_stub("claude")
         os.environ["STUB_GROK"] = "garbage"
         tasks = self.tmp / "t.txt"
         tasks.write_text("Task one.\n")
@@ -436,7 +437,7 @@ class AutoTrainTests(TrainBase):
         self.assertIn("TRIO_ON_START", r.stderr)
         del os.environ["TRIO_ON_START"]
         for n in ("claude", "grok", "gemini"):
-            (self.stubdir / n).unlink()
+            self.remove_stub(n)
         self.assertEqual(self.train("--auto-check").returncode, 1)
 
     def test_no_consent_no_auto_train(self):

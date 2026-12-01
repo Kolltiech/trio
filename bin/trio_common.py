@@ -305,15 +305,34 @@ def run_main(main, prog, argv):
     sys.exit(rc)
 
 
+def _pipe_bytes_waiting(fd):
+    """Windows only. Bytes ready to read from a pipe; 0 = none yet; -1 = the writer is gone (end of input);
+    None = not a pipe (a file or device: a read does not block for long)."""
+    import ctypes
+    import msvcrt
+    k32 = ctypes.windll.kernel32
+    k32.PeekNamedPipe.argtypes = [ctypes.c_void_p, ctypes.c_void_p, ctypes.c_uint32, ctypes.c_void_p,
+                                  ctypes.c_void_p, ctypes.c_void_p]
+    avail = ctypes.c_uint32()
+    if k32.PeekNamedPipe(ctypes.c_void_p(msvcrt.get_osfhandle(fd)), None, 0, None, ctypes.byref(avail), None):
+        return avail.value
+    return -1 if k32.GetLastError() == 109 else None          # ERROR_BROKEN_PIPE
+
+
 def _start_reader(fd):
     """A thread that reads fd to the end and queues the chunks (b"" marks the end). Used where select() does
-    not work on pipes (Windows)."""
+    not work on pipes (Windows). There it polls the pipe instead of blocking in a read, so the thread never
+    holds the handle when the process wants to exit (a read that is still pending can hang the exit)."""
     q = queue.Queue()
 
     def run():
         while True:
             try:
-                chunk = os.read(fd, 65536)
+                n = _pipe_bytes_waiting(fd) if is_windows() and os.name == "nt" else None
+                if n == 0:
+                    time.sleep(0.02)
+                    continue
+                chunk = b"" if n == -1 else os.read(fd, 65536 if not n else min(n, 65536))
             except OSError:
                 chunk = b""
             q.put(chunk)

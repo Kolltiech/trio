@@ -201,7 +201,7 @@ class StatusEditTests(IsolatedCase):
             ts.tomllib = saved
 
     def test_not_installed_cli_is_skipped(self):
-        (self.stubdir / "codex").unlink()
+        self.remove_stub("codex")
         self.assertEqual(ts.status_for("codex", apply=True)[0], "not installed")
         self.assertFalse(self.path("codex").exists())
 

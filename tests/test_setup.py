@@ -85,19 +85,17 @@ class SetupTests(IsolatedCase):
 
     def test_doctor_exit_codes_and_read_only(self):
         r = self.run_script("trio-setup", "--check", stdin="")
-        self.assertEqual(r.returncode, 1)                  # stubs exist but there is no tmux
-        self.assertIn("tmux", r.stdout)
+        self.assertEqual(r.returncode, 1)                  # stubs exist but there is no tmux (no wt on Windows)
+        self.assertIn("wt" if os.name == "nt" else "tmux", r.stdout)
         self.assertIsNone(self.cfg_text())                 # read-only
-        (self.stubdir / "tmux").write_text("#!/bin/sh\nexit 0\n")
-        (self.stubdir / "tmux").chmod(0o755)
+        self.add_pane_host()
         r = self.run_script("trio-setup", "--check", stdin="")
         self.assertEqual(r.returncode, 0, r.stdout)
 
     def test_doctor_fails_without_cloud_cli(self):
         for n in ("claude", "grok", "gemini"):
-            (self.stubdir / n).unlink()
-        (self.stubdir / "tmux").write_text("#!/bin/sh\nexit 0\n")
-        (self.stubdir / "tmux").chmod(0o755)
+            self.remove_stub(n)
+        self.add_pane_host()
         self.assertEqual(self.run_script("trio-setup", "--check", stdin="").returncode, 1)
 
     def test_setup_without_ollama_still_works(self):

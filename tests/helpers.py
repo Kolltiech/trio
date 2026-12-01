@@ -141,6 +141,20 @@ def make_stub(dirpath, name, program=None):
         p.chmod(0o755)
 
 
+def make_custom_stub(dirpath, name, body):
+    """A stub CLI whose behaviour is the Python code `body` (it can read sys.stdin)."""
+    d = Path(dirpath)
+    code = "#!%s\n%s\n" % (sys.executable, body)
+    if os.name == "nt":
+        with open(str(d / (name + ".stub.py")), "w", encoding="utf-8", newline="\n") as fh:
+            fh.write(code)
+        (d / (name + ".cmd")).write_bytes(('@echo off\r\n"%s" "%%~dp0%s.stub.py" %%*\r\nexit /b %%ERRORLEVEL%%\r\n'
+                                           % (sys.executable, name)).encode("ascii"))
+    else:
+        (d / name).write_text(code)
+        (d / name).chmod(0o755)
+
+
 def make_stubs(dirpath, names=("claude", "grok", "gemini")):
     for n in names:
         make_stub(dirpath, n)
@@ -261,13 +275,29 @@ class IsolatedCase(unittest.TestCase):
         self._tmp.cleanup()
         self._home.cleanup()
 
+    def remove_stub(self, name):
+        """Take a stub CLI off the PATH (all the files it is made of)."""
+        for f in (name, name + ".cmd", name + ".stub.py", name + ".exe"):
+            try:
+                (self.stubdir / f).unlink()
+            except OSError:
+                pass
+
+    def add_pane_host(self):
+        """What `trio doctor` needs besides a cloud CLI: tmux, or `wt` on Windows."""
+        if os.name == "nt":
+            (self.stubdir / "wt.cmd").write_text("@exit /b 0\r\n")
+        else:
+            (self.stubdir / "tmux").write_text("#!/bin/sh\nexit 0\n")
+            (self.stubdir / "tmux").chmod(0o755)
+
     def git_repo(self, name="proj", files=None):
         d = self.tmp / name
         d.mkdir()
         files = files or {"main.py": "def add(a, b):\n    return a + b\n", "README.md": "# demo\n"}
         for f, c in files.items():
             (d / f).parent.mkdir(parents=True, exist_ok=True)
-            (d / f).write_text(c)
+            (d / f).write_text(c, encoding="utf-8")
         g = lambda *a: subprocess.run(["git", "-C", str(d), *a], check=True, capture_output=True)
         g("init", "-q")
         g("add", "-f", ".")
@@ -277,5 +307,5 @@ class IsolatedCase(unittest.TestCase):
     def run_script(self, script, *args, cwd=None, stdin="", env=None, timeout=60):
         e = dict(os.environ)
         e.update(env or {})
-        return subprocess.run([sys.executable, str(BIN / script), *args], capture_output=True, text=True,
-                              input=stdin, cwd=cwd, env=e, timeout=timeout)
+        return subprocess.run([sys.executable, str(BIN / script), *args], capture_output=True, encoding="utf-8",
+                              errors="replace", input=stdin, cwd=cwd, env=e, timeout=timeout)

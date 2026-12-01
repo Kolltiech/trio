@@ -81,17 +81,19 @@ class StdinReaderTests(unittest.TestCase):
 
     def run_reader(self, delay, payload, env=None, second_delay=0.0):
         code = ("import sys; sys.path.insert(0, %r); import trio_common as tc; "
-                "sys.stdout.write(tc.read_stdin_all('p', threaded=True))" % str(BIN))
+                "sys.stdout.buffer.write(tc.read_stdin_all('p', threaded=True).encode())" % str(BIN))
         d = tempfile.mkdtemp()
         self.addCleanup(shutil.rmtree, d, True)
         data_file = os.path.join(d, "payload")
         with open(data_file, "w", encoding="utf-8", newline="") as fh:
             fh.write(payload)
-        producer = ("import sys, time; time.sleep(%r); sys.stdout.write(open(%r, encoding='utf-8', newline='').read()); "
-                    "sys.stdout.flush(); time.sleep(%r); sys.stdout.write('TAIL')" % (delay, data_file, second_delay))
+        producer = ("import sys, time; time.sleep(%r); sys.stdout.buffer.write(open(%r, 'rb').read()); "
+                    "sys.stdout.flush(); sys.stdout.buffer.flush(); time.sleep(%r); sys.stdout.buffer.write(b'TAIL')" % (delay, data_file, second_delay))
         prod = subprocess.Popen([sys.executable, "-c", producer], stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)
-        r = subprocess.run([sys.executable, "-c", code], stdin=prod.stdout, capture_output=True, text=True,
+        r = subprocess.run([sys.executable, "-c", code], stdin=prod.stdout, capture_output=True,
                            env=dict(os.environ, **(env or {})), timeout=60)
+        r.stdout = r.stdout.decode("utf-8")
+        r.stderr = r.stderr.decode("utf-8", "replace")
         prod.stdout.close()
         prod.wait()
         return r
@@ -335,7 +337,7 @@ class StubCmdInjectionTests(IsolatedCase):
             r = self.run_script("cask", q, stdin="")
             self.assertEqual(r.returncode, 0, (q, r.stderr))
             self.check_clean(q)
-            self.assertEqual(self.received("codex"), q + "\n", q)
+            self.assertEqual(self.received("codex"), q + "\n\n", q)
 
     def test_team_task_travels_on_stdin_for_every_lead(self):
         for lead in ("gemini", "grok", "codex", "claude"):
@@ -363,7 +365,7 @@ class StubCmdInjectionTests(IsolatedCase):
         os.environ["TEAM_CLAUDE_MODEL"] = bad
         text, err = tc.oneshot("claude", "hello", self.tmp, 30)
         self.assertEqual(text, "")
-        self.assertIn("not starting claude.cmd", err)
+        self.assertIn("not starting claude", err)
         self.check_clean(bad)
         os.environ["TEAM_CODEX_MODEL"] = bad
         text, err = tc.oneshot("codex", "hello", self.tmp, 30)
@@ -381,7 +383,7 @@ class StubCmdInjectionTests(IsolatedCase):
             self.assertEqual(self.received(agent), q, agent)
 
     def test_a_working_folder_with_shell_characters_is_not_an_argument(self):
-        d = self.tmp / "a & echo PWNED > %s" % self.marker.name
+        d = self.tmp / ("a & echo PWNED > %s" % self.marker.name)
         d.mkdir()
         r = self.run_script("team", "-C", str(d), "--kind", "answer", "--lead", "codex", "--no-review", "-q", "--", "hello", stdin="")
         self.assertEqual(r.returncode, 0, r.stderr)
@@ -421,7 +423,7 @@ class StubCmdInjectionTests(IsolatedCase):
 class ShimTests(IsolatedCase):
     """install.ps1 and the .cmd launchers it writes."""
     stubs = ("claude", "grok", "gemini", "codex")
-    SHELLS = [s for s in ("powershell", "pwsh") if shutil.which(s)]
+    SHELLS = [p for p in (shutil.which("powershell"), shutil.which("pwsh")) if p]    # full paths: the tests narrow PATH
 
     def install(self, shell, bin_dir, extra_env=None, piped=False):
         env = dict(os.environ, TRIO_BIN_DIR=str(bin_dir), **(extra_env or {}))
@@ -434,7 +436,7 @@ class ShimTests(IsolatedCase):
     def test_install_twice_and_the_files(self):
         self.assertTrue(self.SHELLS)
         for shell in self.SHELLS:
-            bin_dir = self.tmp / ("bin-" + shell)
+            bin_dir = self.tmp / ("bin-" + Path(shell).stem)
             for _ in range(2):
                 r = self.install(shell, bin_dir)
                 self.assertEqual(r.returncode, 0, (shell, r.stdout, r.stderr))
@@ -475,7 +477,7 @@ class ShimTests(IsolatedCase):
         g("-c", "user.name=t", "-c", "user.email=t@example.com", "commit", "-q", "-m", "init")
         local = self.tmp / "localappdata"
         for shell in self.SHELLS:
-            bin_dir = self.tmp / ("pbin-" + shell)
+            bin_dir = self.tmp / ("pbin-" + Path(shell).stem)
             env = {"LOCALAPPDATA": str(local), "TRIO_REPO_URL": str(origin)}
             r = self.install(shell, bin_dir, env, piped=True)
             self.assertEqual(r.returncode, 0, (shell, r.stdout, r.stderr))

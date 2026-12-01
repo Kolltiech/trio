@@ -43,7 +43,7 @@ class CodexCommandTests(CodexCase):
         text, err = tc.oneshot("codex", "q", self.tmp, 30)
         self.assertEqual(text, "")
         self.assertIn("boom", err)
-        (self.stubdir / "codex").unlink()
+        self.remove_stub("codex")
         self.assertIn("not installed", tc.oneshot("codex", "q", self.tmp, 30)[1])
 
     def test_cask_helper(self):
@@ -63,7 +63,7 @@ class CodexMcpTests(CodexCase):
         text, err = trio_mcp.call_tool("ask_codex", {"question": "hi"})
         self.assertFalse(err)
         self.assertEqual(text, "stub answer from codex")
-        (self.stubdir / "codex").unlink()
+        self.remove_stub("codex")
         self.assertNotIn("ask_codex", {t["name"] for t in trio_mcp.list_tools()})
         text, err = trio_mcp.call_tool("ask_codex", {"question": "hi"})
         self.assertTrue(err)
@@ -96,7 +96,10 @@ class CodexTeamTests(CodexCase):
             self.assertNotIn("danger", l)
             self.assertNotIn("bypass", l)
             self.assertNotIn("read this", l)
-            self.assertIn(f"-C {self.repo}", l)
+            if os.name == "nt":      # the folder is the child's working directory only: a .cmd program gets no paths from us
+                self.assertNotIn(" -C ", l)
+            else:
+                self.assertIn(f"-C {self.repo}", l)
 
     def test_guardrails_with_codex_as_lead_or_reviewer(self):
         t = self.team
@@ -113,7 +116,7 @@ class CodexTeamTests(CodexCase):
         self.assertNotIn(plan["reviewer"], ("none", "codex"))
 
     def test_fallback_order_includes_codex_after_grok(self):
-        (self.stubdir / "grok").unlink()
+        self.remove_stub("grok")
         agent, text = self.team.run_with_fallback("grok", "q", self.repo, False, "x")
         self.assertEqual((agent, text), ("codex", "stub answer from codex"))
 
@@ -132,7 +135,7 @@ class CodexTeamTests(CodexCase):
 class CodexTeacherTests(CodexCase):
     def test_default_teachers_include_codex_when_installed(self):
         self.assertEqual(tt.default_teachers(), ["grok", "gemini", "codex", "claude"])
-        (self.stubdir / "codex").unlink()
+        self.remove_stub("codex")
         self.assertEqual(tt.default_teachers(), ["grok", "gemini", "claude"])
 
     def test_codex_can_grade(self):
@@ -148,9 +151,8 @@ class CodexTeacherTests(CodexCase):
 
     def test_doctor_counts_codex_as_a_cloud_cli(self):
         for n in ("claude", "grok", "gemini"):
-            (self.stubdir / n).unlink()
-        (self.stubdir / "tmux").write_text("#!/bin/sh\nexit 0\n")
-        (self.stubdir / "tmux").chmod(0o755)
+            self.remove_stub(n)
+        self.add_pane_host()
         r = self.run_script("trio-setup", "--check", stdin="")
         self.assertEqual(r.returncode, 0, r.stdout)
         self.assertIn("codex", r.stdout)
@@ -185,7 +187,7 @@ class CodexLayoutTests(CodexCase):
         self.assertIn("send-keys -t %5 codex --worktree C-m", self.start("-w"))
 
     def test_classic_layout_without_codex(self):
-        (self.stubdir / "codex").unlink()
+        self.remove_stub("codex")
         log = self.start()
         self.assertEqual(log.count("split-window"), 4)
         self.assertNotIn("CODEX", log)

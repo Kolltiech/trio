@@ -6,6 +6,7 @@
 #   GASK_MODEL=<id> picks a model. Read-only: runs in Gemini's plan mode, so it cannot edit files.
 import os
 import shutil
+import subprocess
 import sys
 
 import trio_common as tc
@@ -23,21 +24,26 @@ def main(argv):
     args += ["-p", prompt]
     # inside a trio session, show this call in the Gemini pane (see trio-live); otherwise run it directly
     live = tc.live_start("gemini", prompt)
-    if live:
-        sys.stdout.flush()
-        with open(live, "ab") as lo, open(live, "ab") as le:
-            rc = tc.run_tee(args, None, [lo, sys.stdout.buffer], [le, sys.stderr.buffer])
-        tc.live_end("gemini", rc)
-        return rc
     exe = shutil.which("gemini")
     if not exe:
         sys.stderr.write("gask: gemini is not installed\n")
+        if live:
+            tc.live_end("gemini", 127)
         return 127
+    # piped input is read like xask and cask do (to the end, with a note after 5 s, TRIO_STDIN_WAIT) and handed to
+    # gemini on its stdin; without piped data gemini gets an empty closed pipe, never a terminal or an open stdin
+    try:
+        sys.stdin.reconfigure(errors="surrogateescape")
+    except (AttributeError, ValueError):
+        pass
+    data = tc.read_stdin_all("gask").encode("utf-8", "surrogateescape")
     sys.stdout.flush()
-    if os.name == "nt":
-        import subprocess
-        return subprocess.call([exe] + args[1:])
-    os.execv(exe, [exe] + args[1:])
+    if live:
+        with open(live, "ab") as lo, open(live, "ab") as le:
+            rc = tc.run_tee(args, data, [lo, sys.stdout.buffer], [le, sys.stderr.buffer])
+        tc.live_end("gemini", rc)
+        return rc
+    return tc.exit_code(subprocess.run([exe] + args[1:], input=data).returncode)
 
 
 if __name__ == "__main__":

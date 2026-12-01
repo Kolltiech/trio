@@ -575,9 +575,15 @@ def main():
     return 0
 
 
-if __name__ == "__main__":
+def _entry(_argv):
     try:
-        sys.exit(main())
+        return main()
     except KeyboardInterrupt:
         print("\nteam: interrupted", file=sys.stderr)
-        sys.exit(130)
+        return 130
+
+
+if __name__ == "__main__":
+    if trio_common is not None:
+        trio_common.run_main(_entry, "team", sys.argv[1:])    # no traceback, whatever goes wrong
+    sys.exit(_entry([]))

@@ -348,7 +348,9 @@ class SlowPipeTests(TrioCase):
     def slow(self, script, delay, data, env=None, timeout=60):
         pl = self.tmp / "prompts.log"
         e = dict(os.environ, STUB_PROMPT_LOG=str(pl), **(env or {}))
-        producer = subprocess.Popen([sys.executable, "-c", "import os,sys,time\ntime.sleep(%s)\ntry:\n sys.stdout.write(%r); sys.stdout.flush()\nexcept OSError:\n pass\nos._exit(0)" % (delay, data)],
+        feed = self.tmp / "feed.dat"
+        feed.write_bytes(data.encode())
+        producer = subprocess.Popen([sys.executable, "-c", "import os,sys,time\ntime.sleep(%s)\ntry:\n sys.stdout.buffer.write(open(sys.argv[1], 'rb').read()); sys.stdout.flush()\nexcept OSError:\n pass\nos._exit(0)" % delay, str(feed)],
                                     stdout=subprocess.PIPE)
         t0 = time.time()
         r = subprocess.run([sys.executable, str(BIN / script), "q"], stdin=producer.stdout, capture_output=True,
@@ -382,7 +384,7 @@ class SlowPipeTests(TrioCase):
         r, prompt, took = self.slow("xask", 6, "LATE-DATA\n", env={"TRIO_STDIN_WAIT": "1"})
         self.assertEqual(r.returncode, 0, r.stderr)
         self.assertNotIn("LATE-DATA", prompt)
-        self.assertIn("review", "review")                                  # the question itself still went out
+        self.assertTrue(prompt.startswith("=== grok\nq\n"), prompt)         # the question itself still went out
         lines = r.stderr.strip().splitlines()
         self.assertEqual(len(lines), 1, r.stderr)
         self.assertIn("going on without it", lines[0])
@@ -397,6 +399,48 @@ class SlowPipeTests(TrioCase):
         producer.stdout.close()
         producer.wait()
         self.assertIn("FIRST\nSECOND", pl.read_text())
+        self.assertEqual(r.stderr, "")
+
+    def test_gask_hands_slow_piped_input_to_gemini_on_stdin(self):
+        r, prompt, _ = self.slow("gask", 4, "SLOW-DATA\n")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertEqual(prompt, "=== gemini\nSLOW-DATA\n\n")
+        self.assertEqual(r.stderr, "")
+        line = (self.tmp / "stub.log").read_text().strip().splitlines()[-1]
+        self.assertEqual(line, "gemini --approval-mode plan --skip-trust -o text -p q")   # the question is still on argv, the data is not
+
+    def test_gask_says_it_is_waiting_after_5_seconds(self):
+        r, prompt, _ = self.slow("gask", 6.5, "SLOW-DATA\n")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertIn("SLOW-DATA", prompt)
+        lines = r.stderr.strip().splitlines()
+        self.assertEqual(len(lines), 1, r.stderr)
+        self.assertTrue(lines[0].startswith("gask: waiting for piped input"), lines[0])
+
+    def test_gask_stdin_wait_gives_up_with_one_line(self):
+        r, prompt, took = self.slow("gask", 6, "LATE-DATA\n", env={"TRIO_STDIN_WAIT": "1"})
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertNotIn("LATE-DATA", prompt)
+        self.assertTrue(prompt.startswith("=== gemini\n"), prompt)         # gemini still ran, with nothing on stdin
+        lines = r.stderr.strip().splitlines()
+        self.assertEqual(len(lines), 1, r.stderr)
+        self.assertIn("going on without it", lines[0])
+        self.assertLess(took, 5.5)
+
+    def test_gask_with_a_big_input_gets_all_of_it(self):
+        data = "".join("line %06d of the diff\n" % i for i in range(45000))      # about 1 MB
+        self.assertGreater(len(data), 1000000)
+        r, prompt, _ = self.slow("gask", 0, data)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertEqual(prompt, "=== gemini\n" + data + "\n")
+
+    def test_gask_without_input_does_not_leave_gemini_waiting(self):
+        t0 = time.time()
+        r = subprocess.run([sys.executable, str(BIN / "gask"), "q"], stdin=subprocess.DEVNULL, capture_output=True,
+                           text=True, env=dict(os.environ), timeout=30)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertEqual(r.stdout.strip(), "stub answer from gemini")
+        self.assertLess(time.time() - t0, 2.5)
         self.assertEqual(r.stderr, "")
 
     def test_dev_null_returns_at_once(self):
@@ -508,6 +552,32 @@ class NoTracebackTests(TrioCase):
         self.assertNotIn("Traceback", r.stderr)
         self.assertEqual(len(r.stderr.strip().splitlines()), 1, r.stderr)
         self.assertIn("no longer exists", r.stderr)
+
+    ENTRY_POINTS = (("agents", ["welcome"]), ("agents", ["resume"]), ("gask", ["q"]), ("xask", ["q"]), ("cask", ["q"]),
+                    ("lask", ["q"]), ("team", ["-n", "--kind", "answer", "--lead", "gemini", "--", "hi"]),
+                    ("trio-mcp", []), ("trio-train", ["--auto-check"]), ("trio-setup", ["--check"]),
+                    ("trio-layout", []), ("trio-live", ["reset"]), ("trio-statusline", []))
+
+    def test_every_entry_point_survives_closed_stdin_and_a_deleted_folder(self):
+        gone = self.tmp / "gone"
+        for script, args in self.ENTRY_POINTS:
+            argv = " ".join([str(sys.executable), str(BIN / script)] + [("'%s'" % a) for a in args])
+            for label, cmd in (("closed stdin", "%s <&-" % argv),
+                               ("deleted folder", "mkdir %s && cd %s && rmdir %s && %s </dev/null" % (gone, gone, gone, argv))):
+                r = subprocess.run(cmd, shell=True, capture_output=True, text=True, env=dict(os.environ, PWD=str(gone)),
+                                   timeout=60)
+                self.assertNotIn("Traceback", r.stderr, (script, label, r.stderr))
+                if script == "trio-statusline":
+                    self.assertEqual((r.returncode, r.stderr), (0, ""), (label, r.stderr))   # never loud inside an agent's status row
+                if script in ("trio-mcp", "trio-train") and label == "deleted folder":
+                    self.assertNotEqual(r.returncode, 0, script)
+                    self.assertEqual(len(r.stderr.strip().splitlines()), 1, (script, r.stderr))
+
+    def test_enter_at_a_yes_no_prompt_prints_one_newline(self):
+        self.repo("alpha")
+        self.has.write_text("ai-alpha\n")
+        out, _ = PromptTests.pty_run(self, ["alpha"], "\n")
+        self.assertTrue(out.endswith("[y/N] \r\n"), repr(out[-40:]))
 
     def test_the_ask_scripts_never_end_in_a_traceback(self):
         os.environ["TMPDIR"] = str(self.tmp / "no-such-dir")              # mkstemp fails: an OSError

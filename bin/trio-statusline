@@ -127,4 +127,7 @@ def main():
 
 
 if __name__ == "__main__":
-    main()
+    try:                      # a status row inside an agent never fails loudly: whatever goes wrong, print nothing
+        main()
+    except BaseException:
+        pass

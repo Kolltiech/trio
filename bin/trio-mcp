@@ -1,4 +1,5 @@
 #!/usr/bin/env python3
 import sys
+import trio_common as tc
 import trio_mcp
-sys.exit(trio_mcp.main())
+tc.run_main(trio_mcp.main, "trio-mcp", sys.argv[1:])

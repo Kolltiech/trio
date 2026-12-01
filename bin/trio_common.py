@@ -390,8 +390,15 @@ def estimate_tokens(messages):
 
 # ---------- projects and lessons ------------------------------------------------------------------
 
+def getcwd():
+    try:
+        return os.getcwd()
+    except OSError:
+        raise UserError("the current folder no longer exists; cd to a folder that does and try again")
+
+
 def project_root(cwd=None):
-    cwd = Path(cwd or os.getcwd()).resolve()
+    cwd = Path(cwd or getcwd()).resolve()
     try:
         r = subprocess.run(["git", "-C", str(cwd), "rev-parse", "--show-toplevel"],
                            capture_output=True, text=True, timeout=10, stdin=subprocess.DEVNULL)

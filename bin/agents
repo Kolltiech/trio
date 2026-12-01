@@ -201,8 +201,7 @@ def yes(prompt):
     if key is None:
         sys.stderr.write("\n")
         return False
-    sys.stderr.write(key if key not in ("\r",) else "\n")
-    sys.stderr.write("\n")
+    sys.stderr.write("\n" if key in ("\r", "\n") else key + "\n")
     sys.stderr.flush()
     return key in ("y", "Y")
 

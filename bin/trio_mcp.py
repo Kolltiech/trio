@@ -105,7 +105,7 @@ START_DIR = None
 
 
 def start_dir():
-    return os.path.realpath(START_DIR or os.getcwd())
+    return os.path.realpath(START_DIR or tc.getcwd())
 
 
 def allowed_roots():
@@ -268,7 +268,9 @@ def main(argv=None):
         return 0
     tc.apply_config()
     global START_DIR
-    START_DIR = os.getcwd()
+    START_DIR = tc.getcwd()
+    if sys.stdin is None:
+        raise tc.UserError("no standard input (it was closed)")
     real_out = sys.stdout
     sys.stdout = sys.stderr              # nothing but protocol JSON may reach the real stdout
     serve(sys.stdin, real_out)

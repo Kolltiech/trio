@@ -5,6 +5,8 @@
 # Overrides: TRIO_BIN_DIR = where the scripts go (default %USERPROFILE%\.local\bin), TRIO_REPO_URL,
 # TRIO_REPO_REF (pin a tag or commit). It changes nothing outside those folders: no registry, no PATH edit
 # (it prints the one command that adds the folder to your PATH and leaves it to you).
+# TRIO_PYTHON = the Python the launchers run, instead of the automatic choice: a full path, or plain words such
+# as `py -3.12` (letters, digits and . _ : - and spaces only).
 # Needs Python 3.9 or newer (the `py` launcher or `python`) and git for the piped form.
 # ASCII only on purpose: Windows PowerShell 5.1 reads a file without a byte-order mark as ANSI.
 
@@ -47,7 +49,15 @@ function Install-Trio {
     # placeholder named python.exe is not).
     $check = 'import sys; sys.exit(0 if sys.version_info >= (3, 9) else 1)'
     $runner = $null
-    if (Get-Command py -ErrorAction SilentlyContinue) {
+    if ($env:TRIO_PYTHON) {
+        if (Test-Path -LiteralPath $env:TRIO_PYTHON -PathType Leaf) {
+            $runner = '"' + $env:TRIO_PYTHON + '"'
+        } elseif ($env:TRIO_PYTHON -match '^[A-Za-z0-9._: -]+$') {
+            $runner = $env:TRIO_PYTHON
+        } else {
+            throw 'install: TRIO_PYTHON must be the path of a program, or plain words such as: py -3.12'
+        }
+    } elseif (Get-Command py -ErrorAction SilentlyContinue) {
         & py -3 -c $check 2>$null
         if ($LASTEXITCODE -eq 0) { $runner = 'py -3' }
     }

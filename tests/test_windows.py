@@ -320,7 +320,8 @@ class StubCmdInjectionTests(IsolatedCase):
         self.assertEqual(line, "gemini --approval-mode plan --skip-trust -o text -p Carry out the instructions given above on stdin.")
 
     def test_gask_with_piped_data_keeps_question_and_data(self):
-        r = self.run_script("gask", "x & echo PWNED > %s" % self.marker, stdin="data \u2713\r\nmore\n")
+        r = subprocess.run([sys.executable, str(BIN / "gask"), "x & echo PWNED > %s" % self.marker], capture_output=True,
+                           input="data \u2713\r\nmore\n".encode("utf-8"), env=dict(os.environ), timeout=60)
         self.assertEqual(r.returncode, 0, r.stderr)
         self.check_clean("")
         self.assertEqual(self.received("gemini"), "x & echo PWNED > %s\n\ndata \u2713\r\nmore\n" % self.marker)
@@ -383,12 +384,12 @@ class StubCmdInjectionTests(IsolatedCase):
             self.assertEqual(self.received(agent), q, agent)
 
     def test_a_working_folder_with_shell_characters_is_not_an_argument(self):
-        d = self.tmp / ("a & echo PWNED > %s" % self.marker.name)
+        d = self.tmp / "a & echo PWNED & x^y %PATH%"
         d.mkdir()
         r = self.run_script("team", "-C", str(d), "--kind", "answer", "--lead", "codex", "--no-review", "-q", "--", "hello", stdin="")
         self.assertEqual(r.returncode, 0, r.stderr)
-        self.assertFalse((d / self.marker.name).exists())
         self.assertFalse(self.marker.exists())
+        self.assertFalse((self.tmp / "PWNED").exists())
         self.assertNotIn("-C", (self.tmp / "stub.log").read_text())          # on Windows the folder is the child's cwd only
 
     def test_non_ascii_text_goes_through_unharmed(self):
@@ -426,7 +427,7 @@ class ShimTests(IsolatedCase):
     SHELLS = [p for p in (shutil.which("powershell"), shutil.which("pwsh")) if p]    # full paths: the tests narrow PATH
 
     def install(self, shell, bin_dir, extra_env=None, piped=False):
-        env = dict(os.environ, TRIO_BIN_DIR=str(bin_dir), **(extra_env or {}))
+        env = dict(os.environ, TRIO_BIN_DIR=str(bin_dir), TRIO_PYTHON=sys.executable, **(extra_env or {}))   # the Python under test
         if piped:
             cmd = [shell, "-NoProfile", "-Command", "Get-Content -Raw -LiteralPath '%s' | Invoke-Expression" % (ROOT / "install.ps1")]
         else:
@@ -513,10 +514,24 @@ class ShimTests(IsolatedCase):
         self.assertIn("trio doctor", r.stdout)
         self.assertIn("wt ", r.stdout)
 
-    def test_the_shim_uses_the_same_python_as_the_tests(self):
-        probe = subprocess.run(["py", "-3", "-c", "import sys; print(sys.version_info[:2])"], capture_output=True, text=True,
-                               env=dict(os.environ))
-        self.assertEqual(probe.stdout.strip(), str(sys.version_info[:2]), "set PY_PYTHON to the version under test")
+    def test_the_launcher_command_is_chosen_at_install_time(self):
+        env = dict(os.environ, TRIO_BIN_DIR=str(self.tmp / "b1"))
+        env.pop("TRIO_PYTHON", None)
+        r = subprocess.run([self.SHELLS[0], "-NoProfile", "-ExecutionPolicy", "Bypass", "-File", str(ROOT / "install.ps1")],
+                           capture_output=True, text=True, env=env, stdin=subprocess.DEVNULL, timeout=300)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertIn("(launchers: py -3)", r.stdout)                       # the py launcher when there is one
+        self.assertIn(b'py -3 "%~dp0agents" %*', (self.tmp / "b1" / "trio.cmd").read_bytes())
+        env["TRIO_PYTHON"] = sys.executable
+        r = subprocess.run([self.SHELLS[0], "-NoProfile", "-ExecutionPolicy", "Bypass", "-File", str(ROOT / "install.ps1")],
+                           capture_output=True, text=True, env=dict(env, TRIO_BIN_DIR=str(self.tmp / "b2")), stdin=subprocess.DEVNULL, timeout=300)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertIn(('"%s" "%%~dp0agents" %%*' % sys.executable).encode(), (self.tmp / "b2" / "trio.cmd").read_bytes())
+        env["TRIO_PYTHON"] = "py -3 & calc"                                  # not plain words: refused
+        r = subprocess.run([self.SHELLS[0], "-NoProfile", "-ExecutionPolicy", "Bypass", "-File", str(ROOT / "install.ps1")],
+                           capture_output=True, text=True, env=dict(env, TRIO_BIN_DIR=str(self.tmp / "b3")), stdin=subprocess.DEVNULL, timeout=300)
+        self.assertNotEqual(r.returncode, 0)
+        self.assertFalse((self.tmp / "b3" / "trio.cmd").exists())
 
     def test_exit_code_and_stdin_pass_through_the_shim(self):
         self.installed()

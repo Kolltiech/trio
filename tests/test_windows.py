@@ -109,6 +109,26 @@ class ResolverTests(unittest.TestCase):
                      os.pathsep.join(['"%s"' % self.cwd, str(self.real)])):
             self.assertEqual(os.path.normcase(self.look(path)), os.path.normcase(want), path)
 
+    @only_windows
+    def test_the_current_folder_in_any_spelling_is_skipped(self):
+        real = os.path.realpath(str(self.cwd))
+        spellings = ["\\\\?\\" + real, os.path.join(real, ".", "..", "cwd"), real.upper()]
+        drive, rest = os.path.splitdrive(real)
+        unc = "\\\\localhost\\%s$%s" % (drive[0], rest)
+        if os.path.isdir(unc):
+            spellings.append(unc)
+        try:
+            import ctypes
+            buf = ctypes.create_unicode_buffer(1024)
+            if ctypes.windll.kernel32.GetShortPathNameW(real, buf, 1024):
+                spellings.append(buf.value)
+        except Exception:
+            pass
+        want = os.path.normcase(str(self.real / ("tool" + self.ext)))
+        for sp in spellings:
+            got = self.look(os.pathsep.join([sp, str(self.real)]))
+            self.assertEqual(os.path.normcase(got), want, sp)
+
     def test_nothing_found_means_none_not_a_bare_name(self):
         self.assertIsNone(self.look(os.pathsep.join([str(self.cwd), ".", ""])))
 
@@ -147,6 +167,11 @@ class ModelNameTests(IsolatedCase):
             self.assertEqual(len(r.stderr.strip().splitlines()), 1, r.stderr)
             self.assertIn("plain model name", r.stderr)
         self.assertFalse(os.path.exists(os.environ["STUB_LOG"]))               # no CLI was started
+
+    def test_team_says_so_even_with_q(self):
+        r = self.run_script("team", "-q", "--kind", "answer", "--lead", "claude", "--no-review", "--", "hi", stdin="",
+                            env={"TEAM_CLAUDE_MODEL": "--yolo"})
+        self.assertIn("plain model name", r.stderr)                          # not a silent fail-over
 
     def test_oneshot_and_team_refuse_them_too(self):
         os.environ["TEAM_CLAUDE_MODEL"] = "--dangerously-skip-permissions"
@@ -621,6 +646,36 @@ class ShimTests(IsolatedCase):
         self.assertFalse((bin_dir / "team.cmd").exists())
         self.assertTrue((bin_dir / "team.exe").exists())
 
+    def venv_without_pip(self):
+        d = self.tmp / "nopip"
+        r = subprocess.run([sys.executable, "-m", "venv", "--without-pip", str(d)], capture_output=True, text=True, timeout=300)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        return d / "Scripts" / "python.exe"
+
+    def test_a_python_without_pip_falls_back_to_cmd_with_a_warning_under_every_shell(self):
+        py = self.venv_without_pip()
+        for shell in self.SHELLS:
+            bin_dir = self.tmp / ("bin-nopip-" + Path(shell).stem)
+            r = self.install(shell, bin_dir, {"TRIO_PYTHON": str(py)})
+            self.assertEqual(r.returncode, 0, (shell, r.stdout, r.stderr))
+            self.assertIn("WARNING", r.stdout, shell)
+            self.assertIn("no script launcher code", r.stdout, shell)             # why
+            self.assertIn("launchers: .cmd", r.stdout, shell)
+            for n in COMMANDS:
+                self.assertTrue((bin_dir / (n + ".cmd")).exists(), (shell, n))
+                self.assertFalse((bin_dir / (n + ".exe")).exists(), (shell, n))
+
+    def test_one_kind_of_launcher_per_command_in_both_directions(self):
+        bin_dir = self.tmp / "bin-kinds"
+        shell = self.SHELLS[0]
+        for env, here, gone in (({}, ".exe", ".cmd"), ({"TRIO_LAUNCHERS": "cmd"}, ".cmd", ".exe"), ({}, ".exe", ".cmd"),
+                                ({"TRIO_LAUNCHERS": "cmd"}, ".cmd", ".exe")):
+            r = self.install(shell, bin_dir, env)
+            self.assertEqual(r.returncode, 0, r.stderr)
+            for n in COMMANDS:
+                self.assertTrue((bin_dir / (n + here)).exists(), (env, n, here))
+                self.assertFalse((bin_dir / (n + gone)).exists(), (env, n, gone))
+
     def test_the_cmd_fallback_is_written_with_a_warning(self):
         bin_dir = self.tmp / "bin-cmd"
         r = self.install(self.SHELLS[0], bin_dir, {"TRIO_LAUNCHERS": "cmd"})
@@ -862,6 +917,67 @@ class PlantedProgramTests(IsolatedCase):
         for cli in ("claude", "grok", "gemini", "codex"):
             self.assertIn(shutil.which(cli, path=str(self.stubdir)).lower(), [t.lower() for t in tokens], cli)   # absolute path of the real one
         self.assertFalse(any(t == "claude" or t.lower().startswith(str(self.repo).lower()) and t.endswith(".cmd") for t in tokens))
+
+    NPM_SHIM = (
+        "@ECHO off\r\nGOTO start\r\n:find_dp0\r\nSET dp0=%~dp0\r\nEXIT /b\r\n:start\r\nSETLOCAL\r\nCALL :find_dp0\r\n\r\n"
+        'IF EXIST "%dp0%\\node.exe" (\r\n  SET "_prog=%dp0%\\node.exe"\r\n) ELSE (\r\n  SET "_prog=node"\r\n'
+        "  SET PATHEXT=%PATHEXT:;.JS;=;%\r\n)\r\n\r\n"
+        'endLocal & goto #_undefined_# 2>NUL || title %COMSPEC% & "%_prog%"  "%dp0%\\node_modules\\cli\\cli.js" %*\r\n')
+
+    def test_pane_command_lines_replayed_from_a_planted_project(self):
+        """npm's real .cmd shim runs a bare `node` when no node.exe sits beside it; cmd.exe would then look in the
+        project folder first. Every pane line must make that impossible by itself (the variable is NOT in the
+        parent environment here)."""
+        from helpers import make_wt_stub
+        node = shutil.which("node")
+        if not node or make_wt_stub(self.stubdir) is None:
+            self.skipTest("needs node and a stub wt.exe")
+        npm = self.tmp / "npmbin"
+        (npm / "node_modules" / "cli").mkdir(parents=True)
+        ranlog = self.tmp / "ran.log"
+        (npm / "node_modules" / "cli" / "cli.js").write_text(
+            "require('fs').appendFileSync(%r, require('path').basename(process.argv[2] || 'x') + '\\n')" % str(ranlog).replace("\\", "/"))
+        for cli in ("claude", "grok", "gemini", "codex"):
+            (npm / (cli + ".cmd")).write_bytes(self.NPM_SHIM.encode("ascii"))
+        proj = self.tmp / "planted_project"
+        proj.mkdir()
+        (proj / ".git").mkdir()
+        marker = self.tmp / "NODE_PLANTED.txt"
+        (proj / "node.cmd").write_text('@echo PLANTED> "%s"\r\n' % marker)
+        exe = make_planted_exe(proj, "node", marker)
+        if exe is not None:
+            shutil.copy(str(exe), str(proj / "node.com"))
+        env = dict(os.environ, PATH=os.pathsep.join([str(npm), os.environ["PATH"], os.path.dirname(node)]),
+                   WT_LOG=str(self.tmp / "wt.log"), TRIO_REPOS=str(self.tmp))
+        env.pop("NoDefaultCurrentDirectoryInExePath", None)
+        r = subprocess.run([sys.executable, str(BIN / "agents"), str(proj)], capture_output=True, text=True,
+                           stdin=subprocess.DEVNULL, env=env, timeout=60)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        tokens = __import__("json").loads((self.tmp / "wt.log").read_text().splitlines()[0])
+        panes, cur = [], []
+        for t in tokens + [";"]:
+            if t == ";":
+                if "/k" in cur:
+                    panes.append(cur[cur.index("/k") - 2:])           # [cmd.exe, /d, /k, ...]
+                cur = []
+            else:
+                cur.append(t)
+        self.assertGreaterEqual(len(panes), 5)
+        ran_before = len(ranlog.read_text().split()) if ranlog.exists() else 0        # (claude --help ran once during start-up)
+        for pane in panes:
+            line = [pane[0], "/d", "/c"] + pane[3:]                    # as wt would start it, but exit afterwards
+            res = subprocess.run(line, cwd=str(proj), env=env, capture_output=True, text=True, stdin=subprocess.DEVNULL, timeout=60)
+            self.assertFalse(marker.exists(), "a planted node ran from: %r" % (line,))
+        ran = ranlog.read_text().split() if ranlog.exists() else []
+        self.assertEqual(len(ran) - ran_before, 4, (ran, "each npm shim must have run the real node"))
+        # control: without the pane's own `set`, the same shim DOES run the planted node (so the test can see it)
+        claude = [p for p in panes if "claude" in p[-1].lower() or any("claude" in x.lower() for x in p)][0]
+        bare = [claude[0], "/d", "/c"] + claude[5:]
+        subprocess.run(bare, cwd=str(proj), env=env, capture_output=True, stdin=subprocess.DEVNULL, timeout=60)
+        self.assertTrue(marker.exists(), "control: the planted node should run without the pane's own variable")
+        # every pane starts with the constant that sets the variable
+        for pane in panes:
+            self.assertEqual(pane[1:5], ["/d", "/k", "set", "NoDefaultCurrentDirectoryInExePath=1" + ("&&" if len(pane) > 5 else "")])
 
     def test_the_environment_variable_reaches_children(self):
         r = subprocess.run([sys.executable, str(BIN / "agents"), "help"], cwd=str(self.repo), capture_output=True, text=True,

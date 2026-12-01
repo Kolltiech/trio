@@ -53,10 +53,18 @@ def safe_words(command):
     return words
 
 
+HARDEN_VAR = "NoDefaultCurrentDirectoryInExePath=1"      # constant, no user text
+
+
 def shell_pane(words, shell="cmd"):
-    """The pane's program: `cmd /k <words>` keeps the pane open as a shell when the program exits;
-    no words = the default profile's own shell. `shell` is cmd.exe by its absolute path when it is known."""
-    return [shell, "/k"] + list(words) if words else []
+    """The pane's command line. Always `cmd /d /k set NoDefaultCurrentDirectoryInExePath=1[&& <words>]`: the pane
+    itself sets the variable (nothing proves that one set in trio's own process reaches a Windows Terminal pane),
+    so a bare `node` inside an npm .cmd shim is never looked for in the project folder. /k keeps the pane open as
+    a shell when the program exits. `shell` is cmd.exe by its absolute path when it is known. The constants hold no
+    user text; `&&` is cmd's own and wt only splits on ';'."""
+    if not words:
+        return [shell, "/d", "/k", "set", HARDEN_VAR]
+    return [shell, "/d", "/k", "set", HARDEN_VAR + "&&"] + list(words)
 
 
 def _pane(kind, directory, title, words, extra=(), shell="cmd"):

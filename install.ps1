@@ -65,12 +65,20 @@ function Install-Trio {
             throw 'install: TRIO_PYTHON must be the path of a program, or plain words such as: py -3.12'
         }
     } elseif (Get-Command py -ErrorAction SilentlyContinue) {
+        $saved = $ErrorActionPreference
+        $ErrorActionPreference = 'Continue'
         & py -3 -c $check 2>$null
-        if ($LASTEXITCODE -eq 0) { $runner = 'py -3'; $pyCmd = 'py'; $pyArgs = @('-3') }
+        $ok = ($LASTEXITCODE -eq 0)
+        $ErrorActionPreference = $saved
+        if ($ok) { $runner = 'py -3'; $pyCmd = 'py'; $pyArgs = @('-3') }
     }
     if (-not $runner -and (Get-Command python -ErrorAction SilentlyContinue)) {
+        $saved = $ErrorActionPreference
+        $ErrorActionPreference = 'Continue'
         & python -c $check 2>$null
-        if ($LASTEXITCODE -eq 0) { $runner = 'python'; $pyCmd = 'python' }
+        $ok = ($LASTEXITCODE -eq 0)
+        $ErrorActionPreference = $saved
+        if ($ok) { $runner = 'python'; $pyCmd = 'python' }
     }
     if (-not $runner) { throw 'install: Python 3.9 or newer is needed (install it from python.org or the Microsoft Store, then run this again)' }
 
@@ -93,17 +101,30 @@ function Install-Trio {
     $kind = 'cmd'
     if ($env:TRIO_LAUNCHERS -ne 'cmd') {
         $mk = Join-Path $bin 'trio_mkexe.py'
-        $why = (& $pyCmd @pyArgs $mk $bin 2>&1 | Out-String).Trim()
-        if ($LASTEXITCODE -eq 0) { $kind = 'exe' }
+        # Windows PowerShell 5.1 turns a native command's stderr line into a terminating error while
+        # ErrorActionPreference is Stop: switch it off for this one call and look at the exit code instead.
+        $saved = $ErrorActionPreference
+        $ErrorActionPreference = 'Continue'
+        try {
+            $why = (& $pyCmd @pyArgs $mk $bin 2>&1 | ForEach-Object { "$_" } | Out-String).Trim()
+            $code = $LASTEXITCODE
+        } catch {
+            $why = "$_"
+            $code = 1
+        } finally {
+            $ErrorActionPreference = $saved
+        }
+        if ($code -eq 0) { $kind = 'exe' }
     } else {
         $why = 'TRIO_LAUNCHERS=cmd'
     }
-    if ($kind -eq 'exe') {
-        foreach ($name in $commands.Keys) {
-            $old = Join-Path $bin "$name.cmd"
-            if (Test-Path -LiteralPath $old) { Remove-Item -LiteralPath $old -Force }
-        }
-    } else {
+    # one kind of launcher per command: the other kind's file would win (or lose) by PATHEXT order, so it goes
+    $other = if ($kind -eq 'exe') { '.cmd' } else { '.exe' }
+    foreach ($name in $commands.Keys) {
+        $old = Join-Path $bin "$name$other"
+        if (Test-Path -LiteralPath $old) { Remove-Item -LiteralPath $old -Force }
+    }
+    if ($kind -ne 'exe') {
         $ascii = New-Object System.Text.ASCIIEncoding
         foreach ($name in $commands.Keys) {
             $script = $commands[$name]

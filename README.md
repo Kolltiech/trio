@@ -120,10 +120,16 @@ on Windows yet, because the command they would run cannot be checked there.
   `. _ : / \ - ~` and spaces (a model name must also start with a letter or digit, on every platform), otherwise trio
   refuses them. A folder whose path contains `;` cannot be opened in a session (Windows Terminal reads it as a command
   separator).
-- Programs are found by walking `PATH` ourselves and are used by absolute path: a file named `gemini.cmd` or `git.exe` in the
-  folder you are standing in is never run instead of the real one. A pane whose program path has spaces or other special
-  characters (for example `C:\Users\Jo Smith\...`) cannot be given to Windows Terminal safely, so that pane is a plain shell and
-  trio says so; install the CLI where the path is plain to get it back.
+- trio finds programs by walking `PATH` itself and starts them by absolute path, so a file named `gemini.cmd` or `git.exe` in
+  the folder you are standing in is not run instead of the real one (checked on a runner for `gask`, `xask`, `cask`, `team`,
+  MCP, `trio train`, `trio doctor` and the session command). Every pane command line begins with
+  `cmd.exe /d /k set NoDefaultCurrentDirectoryInExePath=1&& ...`, so a bare `node` inside an npm `.cmd` shim is not looked for in
+  your project folder either; the plain-shell panes are `cmd` windows with the same setting. That was replayed on a runner
+  with a planted `node` in the project folder (it did not run); it has not been seen in a real Windows Terminal pane. A pane whose
+  program path has spaces or other special characters (for example `C:\Users\Jo Smith\...`) cannot be given to Windows Terminal
+  safely, so that pane is a plain `cmd` shell and trio says so; install the CLI where the path is plain to get it back.
+- If the Python an `.exe` launcher was made for is moved or uninstalled, the launcher exits with code 1 and prints nothing:
+  run `install.ps1` again.
 - A Windows user name with letters outside A-Z (for example `C:\Users\Zoë`) makes the temp folder unusable for the
   few values that must be arguments of a `.cmd` program, so `xask`, `cask` and a Grok or Codex lead in `team` refuse with a
   plain message; set `TEMP` to a plain folder such as `C:\Temp` to avoid it.

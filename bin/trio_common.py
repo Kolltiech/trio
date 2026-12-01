@@ -97,6 +97,20 @@ def harden_env():
 harden_env()
 
 
+def _is_current_folder(entry, cwd_norm):
+    """True when this PATH entry is the folder we are standing in, however it is spelled (\\\\?\\D:\\x, a UNC
+    admin share, a short name, a link): the same file-system object, else the same normalised text."""
+    try:
+        if os.path.samefile(entry, "."):
+            return True
+    except OSError:
+        pass
+    try:
+        return os.path.normcase(os.path.realpath(entry)) == cwd_norm
+    except OSError:
+        return False
+
+
 def _which_windows(name, path=None):
     """Where a program lives, looked up the safe way on Windows: walk PATH x PATHEXT ourselves; empty, '.',
     relative entries and the current folder are skipped; the answer is an absolute path (or None)."""
@@ -120,10 +134,7 @@ def _which_windows(name, path=None):
             continue
         if os.name == "nt" and not os.path.splitdrive(entry)[0]:
             continue                                          # "\\x" is relative to the current drive
-        try:
-            if cwd is not None and os.path.normcase(os.path.realpath(entry)) == cwd:
-                continue
-        except OSError:
+        if cwd is not None and _is_current_folder(entry, cwd):
             continue
         for n in names:
             p = os.path.join(entry, n)
@@ -974,6 +985,19 @@ def _taskkill():
     return os.path.join(root, "System32", "taskkill.exe")
 
 
+def _resume(p):
+    """Let a process that was started CREATE_SUSPENDED run (NtResumeProcess). False when that did not work."""
+    try:
+        import ctypes
+        from ctypes import wintypes
+        nt = ctypes.windll.ntdll
+        nt.NtResumeProcess.argtypes = [wintypes.HANDLE]
+        nt.NtResumeProcess.restype = ctypes.c_long
+        return nt.NtResumeProcess(wintypes.HANDLE(int(p._handle))) == 0
+    except Exception:
+        return False
+
+
 class _Job:
     """A Windows job object. Everything the child starts joins it, so ending the job ends the whole tree even after
     the child itself has exited (taskkill /T on a PID cannot reach a grandchild whose parent is gone).
@@ -1083,17 +1107,28 @@ def run_command(cmd, stdin_text, cwd, timeout, extra_env=None):
     e.update(extra_env or {})
     win = is_windows()
     cmd = launch_argv(cmd)               # raises UserError for an unsafe .cmd argument
+    job = _Job() if win else None
+    group = _new_group_kwargs()
+    suspended = bool(win and job is not None and job.h is not None and os.name == "nt")
+    if suspended:                        # start frozen, join the job, then let it run: it cannot start a grandchild first
+        group = {"creationflags": group["creationflags"] | 0x00000004}       # CREATE_SUSPENDED
     try:
         kw = {} if win else {"text": True}
         p = subprocess.Popen(cmd, stdin=subprocess.PIPE if stdin_text is not None else subprocess.DEVNULL,
                              stdout=subprocess.PIPE, stderr=subprocess.PIPE, cwd=cwd, env=e,
-                             **_new_group_kwargs(), **kw)
+                             **group, **kw)
     except OSError as ex:
+        if job is not None:
+            job.close()
         return "", f"could not start {cmd[0]}: {ex}", 127
     data = stdin_text.encode("utf-8", "replace") if (win and stdin_text is not None) else stdin_text
-    job = _Job() if win else None
     if job is not None:
         job.assign(p)
+    if suspended:
+        if not _resume(p):
+            kill_tree(p)
+            job.close()
+            return "", f"could not start {cmd[0]}: the new process could not be resumed", 127
 
     def stop_all():
         """Timeout or Ctrl-C: end the child and everything it started."""

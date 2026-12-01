@@ -35,6 +35,10 @@ def W(name):
     return tc.which(name)
 
 
+HARD = "NoDefaultCurrentDirectoryInExePath=1"
+PRE = ["/d", "/k", "set", HARD + "&&"]          # what every pane command starts with after cmd.exe
+
+
 def split(tokens):
     """The commands of a wt command line: lists between the ';' arguments."""
     out, cur = [], []
@@ -61,14 +65,14 @@ class BuilderTests(unittest.TestCase):
         cmds = split(trio_wt.build(D, "trio \u00b7 proj", PANES, True))
         common = lambda title: ["-d", D, "--title", title, "--suppressApplicationTitle"]
         self.assertEqual(cmds, [
-            ["-w", "new", "new-tab"] + common("CLAUDE") + ["cmd", "/k", "claude", "-n", "proj"],
-            ["split-pane", "-H", "-s", "0.2"] + common("trio \u00b7 proj") + ["cmd", "/k", "trio", "welcome"],
+            ["-w", "new", "new-tab"] + common("CLAUDE") + ["cmd", "/d", "/k", "set", HARD + "&&", "claude", "-n", "proj"],
+            ["split-pane", "-H", "-s", "0.2"] + common("trio \u00b7 proj") + ["cmd", "/d", "/k", "set", HARD + "&&", "trio", "welcome"],
             ["move-focus", "up"],
-            ["split-pane", "-V", "-s", "0.5"] + common("GROK") + ["cmd", "/k", "grok"],
-            ["split-pane", "-V", "-s", "0.5"] + common("GEMINI") + ["cmd", "/k", "gemini"],
-            ["split-pane", "-H", "-s", "0.5"] + common("LOCAL") + ["cmd", "/k", "lask", "-i"],
+            ["split-pane", "-V", "-s", "0.5"] + common("GROK") + ["cmd", "/d", "/k", "set", HARD + "&&", "grok"],
+            ["split-pane", "-V", "-s", "0.5"] + common("GEMINI") + ["cmd", "/d", "/k", "set", HARD + "&&", "gemini"],
+            ["split-pane", "-H", "-s", "0.5"] + common("LOCAL") + ["cmd", "/d", "/k", "set", HARD + "&&", "lask", "-i"],
             ["move-focus", "left"],
-            ["split-pane", "-H", "-s", "0.5"] + common("CODEX") + ["cmd", "/k", "codex"],
+            ["split-pane", "-H", "-s", "0.5"] + common("CODEX") + ["cmd", "/d", "/k", "set", HARD + "&&", "codex"],
             ["move-focus", "down"]])
 
     def test_layout_without_codex_is_claude_then_a_stack(self):
@@ -83,7 +87,7 @@ class BuilderTests(unittest.TestCase):
         panes = dict(PANES, grok=("GROK", []))
         cmds = split(trio_wt.build(D, "trio", panes, False))
         grok = [c for c in cmds if "GROK" in c][0]
-        self.assertEqual(grok[-1], "--suppressApplicationTitle")          # no commandline: the default profile's shell
+        self.assertEqual(grok[-5:], ["cmd", "/d", "/k", "set", HARD])        # no program: a shell that still has the variable set
 
     def test_every_pane_has_a_title_and_starts_in_the_folder(self):
         for c in split(trio_wt.build(D, "trio", PANES, True)):
@@ -194,16 +198,16 @@ class SessionTests(WtCase):
         titles = [c[c.index("--title") + 1] for c in cmds if "--title" in c]
         self.assertEqual(len(titles), 6)
         self.assertIn("trio \u00b7 proj", titles)
-        self.assertEqual(self.pane(cmds, "CODEX \u00b7 builder / independent reviewer")[-3:], [CMD, "/k", W("codex")])
-        self.assertEqual(self.pane(cmds, "GROK \u00b7 builder / independent reviewer")[-3:], [CMD, "/k", W("grok")])
-        self.assertEqual(cmds[0][-5:], [CMD, "/k", W("claude"), "-n", "proj"])       # the stub claude has --name
+        self.assertEqual(self.pane(cmds, "CODEX \u00b7 builder / independent reviewer")[-6:], [CMD, *PRE, W("codex")])
+        self.assertEqual(self.pane(cmds, "GROK \u00b7 builder / independent reviewer")[-6:], [CMD, *PRE, W("grok")])
+        self.assertEqual(cmds[0][-8:], [CMD, *PRE, W("claude"), "-n", "proj"])       # the stub claude has --name
 
     def test_the_team_strip_runs_trio_welcome_when_trio_is_installed(self):
         make_stub(self.stubdir, "trio")                  # a `trio` on PATH (a launcher or a link)
         self.repo("proj")
         self.assertEqual(self.trio("proj")[0], 0)
         team = self.pane(self.one_call(), "trio \u00b7 proj")
-        self.assertEqual(team[-4:], [CMD, "/k", W("trio"), "welcome"])
+        self.assertEqual(team[-7:], [CMD, *PRE, W("trio"), "welcome"])
 
     def test_without_codex_the_classic_stack(self):
         for f in list(self.stubdir.glob("codex*")):
@@ -228,10 +232,10 @@ class SessionTests(WtCase):
         os.environ["TRIO_REPOS"] = str(self.tmp)
         self.assertEqual(self.trio("-w", "real")[0], 0)
         cmds = self.one_call()
-        self.assertEqual(self.pane(cmds, "GROK \u00b7 builder / independent reviewer")[-4:], [CMD, "/k", W("grok"), "-w"])
-        self.assertEqual(self.pane(cmds, "GEMINI \u00b7 bulk reading / research")[-4:], [CMD, "/k", W("gemini"), "-w"])
-        self.assertEqual(self.pane(cmds, "CODEX \u00b7 builder / independent reviewer")[-4:], [CMD, "/k", W("codex"), "--worktree"])
-        self.assertEqual(cmds[0][-5:], [CMD, "/k", W("claude"), "-n", "real"])       # Claude is not given a worktree
+        self.assertEqual(self.pane(cmds, "GROK \u00b7 builder / independent reviewer")[-7:], [CMD, *PRE, W("grok"), "-w"])
+        self.assertEqual(self.pane(cmds, "GEMINI \u00b7 bulk reading / research")[-7:], [CMD, *PRE, W("gemini"), "-w"])
+        self.assertEqual(self.pane(cmds, "CODEX \u00b7 builder / independent reviewer")[-7:], [CMD, *PRE, W("codex"), "--worktree"])
+        self.assertEqual(cmds[0][-8:], [CMD, *PRE, W("claude"), "-n", "real"])       # Claude is not given a worktree
         self.wtlog.unlink()
         (self.tmp / "notgit").mkdir()
         (self.tmp / "notgit" / ".git").mkdir()
@@ -264,7 +268,7 @@ class SessionTests(WtCase):
         self.assertEqual(self.trio("my project v2")[0], 0)
         cmds = self.one_call()
         self.assertTrue(all(c[c.index("-d") + 1] == str(d) for c in cmds if "-d" in c))
-        self.assertEqual(cmds[0][-3:], [CMD, "/k", W("claude")])                       # a name with spaces is not given to claude -n
+        self.assertEqual(cmds[0][-6:], [CMD, *PRE, W("claude")])                       # a name with spaces is not given to claude -n
 
     def test_hostile_folder_and_project_names(self):
         # ';' in the folder: refused with a plain sentence, wt never called
@@ -291,8 +295,8 @@ class SessionTests(WtCase):
             cmds = split(tokens)
             for c in cmds:                                   # what runs in a pane holds only plain words
                 if CMD in c:
-                    for w in c[c.index(CMD):]:
-                        self.assertTrue(trio_wt.SAFE_WORD.match(w) or w == "/k", (n, w))
+                    for w in c[c.index(CMD) + 1:]:
+                        self.assertTrue(trio_wt.SAFE_WORD.match(w) or w in ("/d", "/k", HARD + "&&"), (n, w))
 
     def test_a_folder_with_non_ascii_letters(self):
         d = self.repos / "\u00fcber \u65e5"
@@ -309,24 +313,24 @@ class SessionTests(WtCase):
         self.repo("proj")
         os.environ["TRIO_GEMINI_APPROVAL"] = "auto_edit"
         self.assertEqual(self.trio("proj")[0], 0)
-        self.assertEqual(self.pane(self.one_call(), "GEMINI \u00b7 bulk reading / research")[-5:],
-                         [CMD, "/k", W("gemini"), "--approval-mode", "auto_edit"])
+        self.assertEqual(self.pane(self.one_call(), "GEMINI \u00b7 bulk reading / research")[-8:],
+                         [CMD, *PRE, W("gemini"), "--approval-mode", "auto_edit"])
         self.wtlog.unlink()
         os.environ["TRIO_GEMINI_APPROVAL"] = "rm -rf; yolo"                          # anything else keeps Gemini's prompts
         self.assertEqual(self.trio("proj")[0], 0)
-        self.assertEqual(self.pane(self.one_call(), "GEMINI \u00b7 bulk reading / research")[-3:], [CMD, "/k", W("gemini")])
+        self.assertEqual(self.pane(self.one_call(), "GEMINI \u00b7 bulk reading / research")[-6:], [CMD, *PRE, W("gemini")])
 
     def test_name_agents_switch(self):
         self.repo("proj")
         os.environ["TRIO_NAME_AGENTS"] = "0"
         self.assertEqual(self.trio("proj")[0], 0)
-        self.assertEqual(self.one_call()[0][-3:], [CMD, "/k", W("claude")])
+        self.assertEqual(self.one_call()[0][-6:], [CMD, *PRE, W("claude")])
 
     def test_a_claude_without_the_name_flag_is_started_plain(self):
         os.environ.pop("STUB_CLAUDE_NAMEFLAG")
         self.repo("proj")
         self.assertEqual(self.trio("proj")[0], 0)
-        self.assertEqual(self.one_call()[0][-3:], [CMD, "/k", W("claude")])
+        self.assertEqual(self.one_call()[0][-6:], [CMD, *PRE, W("claude")])
 
     def test_a_project_name_that_is_not_plain_gets_no_name_flag(self):
         for n in ("my app", "a&b", "caf\u00e9"):
@@ -337,25 +341,25 @@ class SessionTests(WtCase):
                 self.wtlog.unlink()
             self.assertEqual(self.trio(str(d))[0], 0, n)
             first = self.one_call()[0]
-            self.assertEqual(first[-3:], [CMD, "/k", W("claude")], n)
+            self.assertEqual(first[-6:], [CMD, *PRE, W("claude")], n)
             self.assertNotIn("-n", first[first.index(CMD):], n)
 
     def test_local_model_pane(self):
         self.repo("proj")
         os.environ["TRIO_LOCAL_CMD"] = "ollama run qwen2.5-coder:7b"
         self.assertEqual(self.trio("proj")[0], 0)                                  # ollama is not installed: a plain shell
-        self.assertNotIn(CMD, self.pane(self.one_call(), "LOCAL \u00b7 free local model"))
+        self.assertNotIn(HARD + "&&", self.pane(self.one_call(), "LOCAL \u00b7 free local model"))
         self.wtlog.unlink()
         make_stub(self.stubdir, "ollama")
         self.assertEqual(self.trio("proj")[0], 0)
-        self.assertEqual(self.pane(self.one_call(), "LOCAL \u00b7 free local model")[-5:],
-                         [CMD, "/k", W("ollama"), "run", "qwen2.5-coder:7b"])
+        self.assertEqual(self.pane(self.one_call(), "LOCAL \u00b7 free local model")[-8:],
+                         [CMD, *PRE, W("ollama"), "run", "qwen2.5-coder:7b"])
         self.wtlog.unlink()
         os.environ["TRIO_LOCAL_CMD"] = "echo hi & calc"
         rc, err = self.trio("proj")
         self.assertEqual(rc, 0)
         self.assertIn("TRIO_LOCAL_CMD", err)
-        self.assertNotIn(CMD, self.pane(self.one_call(), "LOCAL \u00b7 free local model"))     # a plain shell instead
+        self.assertNotIn(HARD + "&&", self.pane(self.one_call(), "LOCAL \u00b7 free local model"))     # a plain shell instead
 
     def test_the_recent_list_and_name_lookup(self):
         for i in range(3):

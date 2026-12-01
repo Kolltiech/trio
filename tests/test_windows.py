@@ -742,7 +742,7 @@ class ShimTests(IsolatedCase):
             out[name] = (lambda exe: lambda prog, arg: dict(args=[exe, "-NoProfile", "-Command", "& " + " ".join(
                 "'%s'" % x.replace("'", "''") for x in prog + [arg])]))(exe)
         if bash and os.path.exists(bash):
-            out["git-bash"] = lambda prog, arg: dict(args=[bash, "-c", '"$@"', "_"] + prog + [arg])
+            out["git-bash"] = lambda prog, arg: dict(args=[bash, "-c", '"$@"', "_"] + [x.replace("\\", "/") for x in prog] + [arg])   # (bash needs C:/ paths)
         return out
 
     def test_hostile_arguments_through_every_caller(self):
@@ -783,6 +783,8 @@ class ShimTests(IsolatedCase):
                 if caller_ran_it:
                     report.append("%s itself executes the injected command in %r (before any launcher)" % (cname, arg))
         print("\nCALLER REPORT\n" + "\n".join(sorted(set(report))))
+        if "git-bash" in self.callers():
+            self.assertFalse([l for l in report if l.startswith("git-bash") and "'a b'" in l], "Git Bash delivered nothing: " + "; ".join(report))
 
 
 @only_windows

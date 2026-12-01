@@ -42,6 +42,10 @@ class ConfigTests(IsolatedCase):
         line = (self.tmp / "stub.log").read_text().strip().splitlines()[-1]
         self.assertIn("-m fromenv", line)
         self.assertFalse(marker.exists())
+        before = os.environ["PATH"]
+        tc.apply_config()
+        self.assertEqual(os.environ["PATH"], before)                  # PATH=/evil in the file is ignored
+        self.assertNotEqual(os.environ["PATH"], "/evil")
         r = self.run_script("xask", "hi", stdin="")
         self.assertEqual(r.returncode, 0, r.stderr)
         self.assertIn("-m fromfile", (self.tmp / "stub.log").read_text().strip().splitlines()[-1])

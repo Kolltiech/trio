@@ -25,7 +25,8 @@ MCP_HELP = """To let your other agents call trio as tools (MCP server `trio-mcp`
   Claude Code   claude mcp add --scope user trio -- trio-mcp
   Gemini CLI    gemini mcp add --scope user trio trio-mcp
   Cursor        add to ~/.cursor/mcp.json:  {"mcpServers": {"trio": {"command": "trio-mcp"}}}
-  Codex         codex mcp add trio -- trio-mcp"""
+  Codex         codex mcp add trio -- trio-mcp
+  Grok          grok mcp add trio trio-mcp"""
 
 
 def existing_train_value():

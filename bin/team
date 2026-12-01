@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""team "task"  — one command; Claude, Grok, Gemini and a local Ollama model ("kai") sort it out between them.
+"""team "task"  — one command; Claude, Grok, Gemini and a local Ollama model sort it out between them.
 
   team "why does the sync job retry forever?"        question about the current folder/repo
   team "add a --json flag to the export command"     build: done on a new branch in a separate worktree
@@ -13,7 +13,7 @@ How it works
   4. You get the final answer (stdout) plus, for builds, the branch, the diff stat and merge/discard commands.
 
 Routing defaults (override with --lead / --reviewer / --kind)
-  draft     text from supplied material (commit msg, docs, summaries)   local model "kai" (free)
+  draft     text from supplied material (commit msg, docs, summaries)   local model (free)
   research  whole-repo reading, web lookups                              Gemini, checked by Grok
   answer    a quick question                                             Gemini
   review    review code or a diff                                        Grok, second opinion Gemini
@@ -28,7 +28,7 @@ Options
   -n, --plan            show the routing and stop
   -C DIR                run in DIR (default: current folder)
   --kind K              draft | research | answer | review | build
-  --lead A              claude | grok | gemini | codex | kai
+  --lead A              claude | grok | gemini | codex | local  (kai is accepted as an old name for local)
   --reviewer A          claude | grok | gemini | codex | none
   --no-review           skip the review step
   --rounds N            revision rounds after a FIX verdict (default 1, max 3)
@@ -38,7 +38,7 @@ Options
 Settings may also live in ${XDG_CONFIG_HOME:-~/.config}/trio/config (`trio setup`); an environment
 variable of the same name wins.
 Env: TEAM_OWNER (your name, used in the rules given to agents), TEAM_CLAUDE_MODEL (default sonnet),
-TEAM_LOCAL_URL / TEAM_LOCAL_MODEL (Ollama endpoint and model for "kai"; default http://127.0.0.1:11434, qwen2.5-coder), TEAM_HOME (default ~/.team). Every run is logged under
+TEAM_LOCAL_URL / TEAM_LOCAL_MODEL (Ollama endpoint and model for the local model; default http://127.0.0.1:11434, qwen2.5-coder), TEAM_HOME (default ~/.team). Every run is logged under
 ~/.team/runs/<time>-<slug>/.
 """
 import json, os, re, shutil, subprocess, sys, tempfile, threading, time, urllib.request
@@ -50,7 +50,14 @@ try:   # shared settings file + lessons (installed next to this script); team st
 except ImportError:
     trio_common = None
 
-AGENTS = ("claude", "grok", "gemini", "codex", "kai")
+AGENTS = ("claude", "grok", "gemini", "codex", "local")
+
+
+def norm_agent(name):
+    """"kai" was the local model's old name; it still works as input (--lead, router answers, MCP)."""
+    name = str(name or "").strip().lower()
+    return "local" if name == "kai" else name
+
 KINDS = ("draft", "research", "answer", "review", "build")
 LOCAL_URL = os.environ.get("TEAM_LOCAL_URL", "http://127.0.0.1:11434")
 LOCAL_MODEL = os.environ.get("TEAM_LOCAL_MODEL", "qwen2.5-coder")
@@ -58,7 +65,7 @@ CLAUDE_MODEL = os.environ.get("TEAM_CLAUDE_MODEL", "sonnet")
 OWNER = os.environ.get("TEAM_OWNER", "the owner")
 HOME = Path(os.environ.get("TEAM_HOME", str(Path.home() / ".team")))
 READ_TIMEOUT, BUILD_TIMEOUT = 900, 2700
-KAI_MAX_CHARS = 60_000
+LOCAL_MAX_CHARS = 60_000
 DIFF_MAX_CHARS = 150_000
 
 SENSITIVE = re.compile(
@@ -107,7 +114,7 @@ class Ticker:
 
 # ---------- agents ----------------------------------------------------------------------------
 
-def kai_up():
+def local_up():
     try:
         urllib.request.urlopen(LOCAL_URL + "/api/tags", timeout=3)
         return True
@@ -116,7 +123,7 @@ def kai_up():
 
 
 def available(agent):
-    return kai_up() if agent == "kai" else shutil.which(agent) is not None
+    return local_up() if agent == "local" else shutil.which(agent) is not None
 
 
 def _run(cmd, cwd, stdin, timeout, label):
@@ -133,7 +140,7 @@ def _run(cmd, cwd, stdin, timeout, label):
 
 def run_agent(agent, prompt, cwd, edit=False, label=""):
     """Returns (text, error). Inside a trio session the call is shown in that agent's pane."""
-    pane = "local" if agent == "kai" else agent
+    pane = agent
     log = trio_common.live_begin(pane, f"team · {label or agent}") if trio_common is not None else ""
     text, err = _run_agent(agent, prompt, cwd, edit, label)
     if log:
@@ -182,14 +189,14 @@ def _run_agent(agent, prompt, cwd, edit=False, label=""):
         cmd = ["claude", "--print", "--output-format", "text", "--model", CLAUDE_MODEL,
                "--permission-mode", "auto" if edit else "plan"]
         return _run(cmd, cwd, prompt, timeout, label)
-    if agent == "kai":
+    if agent == "local":
         if edit:
-            return "", "KAI (local model) is not allowed to edit files"
+            return "", "the local model is not allowed to edit files"
         if trio_common is not None:
             lessons = trio_common.lessons_context(trio_common.project_root(cwd))
             if lessons:   # what `trio train` learned about this repo; nothing changes when there is none
                 prompt = lessons + "\n\n" + prompt
-        if len(prompt) > KAI_MAX_CHARS:
+        if len(prompt) > LOCAL_MAX_CHARS:
             return "", f"too large for the local model ({len(prompt)} chars)"
         body = json.dumps({"model": LOCAL_MODEL, "prompt": prompt, "stream": False,
                            "options": {"num_ctx": 32768}}).encode()
@@ -222,18 +229,18 @@ def run_with_fallback(agent, prompt, cwd, edit, label, exclude=()):
 
 ROUTER_PROMPT = """You are the dispatcher for a team of four AI agents on one developer's Mac. Decide who handles
 the task. Reply with ONE JSON object and nothing else:
-{"kind": "draft|research|answer|review|build", "lead": "claude|grok|gemini|codex|kai",
+{"kind": "draft|research|answer|review|build", "lead": "claude|grok|gemini|codex|local",
  "reviewer": "claude|grok|gemini|codex|none", "reason": "<one short sentence>"}
 
 Kinds:
 - draft: produce text from material already in the task (commit message, docs/help text, translation, summary of
-  pasted input). Lead kai (free local model), reviewer none.
+  pasted input). Lead local (the free local model), reviewer none.
 - answer: a quick factual or how-to question. Lead gemini, reviewer none.
 - research: needs reading across the whole repo, long files, or the web. Lead gemini, reviewer grok.
 - review: review code or a diff for bugs. Lead grok, reviewer gemini.
 - build: create or change files, fix a bug, add a feature, run and fix tests. Lead grok, reviewer gemini.
 Rules:
-- kai never leads build, research or review.
+- local never leads build, research or review.
 - claude is the scarcest agent: use it as lead ONLY for build or review work that is security-sensitive (auth,
   billing/Stripe, access policies, secrets, database migrations/schema) or an architecture decision; then the
   reviewer is grok.
@@ -248,7 +255,7 @@ Task:
 def heuristic_route(task, has_input):
     t = task.lower()
     if re.search(r"\b(commit message|summari[sz]e|translate|rewrite|reword|draft|changelog|release notes)\b", t) and has_input:
-        kind, lead, rev = "draft", "kai", "none"
+        kind, lead, rev = "draft", "local", "none"
     elif re.search(r"\b(review|audit|critique)\b", t):
         kind, lead, rev = "review", "grok", "gemini"
     elif re.search(r"\b(add|implement|build|create|fix|refactor|rename|write|update|change|remove|migrate|make)\b", t):
@@ -275,6 +282,8 @@ def route(task, has_input, cwd):
         if m:
             try:
                 plan = json.loads(m.group(0))
+                plan["lead"] = norm_agent(plan.get("lead"))
+                plan["reviewer"] = norm_agent(plan.get("reviewer"))
                 plan["router"] = a
                 break
             except json.JSONDecodeError:
@@ -290,6 +299,7 @@ def enforce(plan, task, args, has_input):
     notes = []
     if plan.get("kind") not in KINDS:
         plan["kind"] = "answer"
+    plan["lead"] = norm_agent(plan.get("lead"))
     if plan.get("lead") not in AGENTS:
         plan["lead"] = "gemini"
     if plan.get("reviewer") not in ("claude", "grok", "gemini", "codex", "none"):
@@ -304,13 +314,13 @@ def enforce(plan, task, args, has_input):
         plan["lead"] = args.lead
     if args.reviewer:
         plan["reviewer"] = args.reviewer
-    if plan["lead"] == "kai" and plan["kind"] != "draft":
+    if plan["lead"] == "local" and plan["kind"] != "draft":
         plan["lead"] = "grok" if plan["kind"] in ("build", "review") else "gemini"
-        notes.append("KAI only drafts text → lead changed")
+        notes.append("the local model only drafts text → lead changed")
     if plan["lead"] == "gemini" and plan["kind"] == "build":
         plan["lead"] = "grok"
         notes.append("Gemini cannot run commands headlessly → Grok builds")
-    if plan["lead"] == "kai" and not kai_up():
+    if plan["lead"] == "local" and not local_up():
         plan["lead"] = "gemini"
         notes.append("local model unreachable → Gemini drafts")
     if args.no_review:
@@ -495,6 +505,8 @@ def read_piped():
             return sys.stdin.read()
         if stat.S_ISFIFO(mode) or stat.S_ISSOCK(mode):
             ready, _, _ = select.select([sys.stdin], [], [], 3)
+            if not ready:
+                print("team: no piped input arrived within 3 s, going on without it", file=sys.stderr)
             return sys.stdin.read() if ready else ""
     except (OSError, ValueError):
         pass
@@ -510,7 +522,7 @@ def main():
     ap.add_argument("-n", "--plan", action="store_true")
     ap.add_argument("-C", dest="dir", default=".")
     ap.add_argument("--kind", choices=KINDS)
-    ap.add_argument("--lead", choices=AGENTS)
+    ap.add_argument("--lead", choices=AGENTS + ("kai",))
     ap.add_argument("--reviewer", choices=("claude", "grok", "gemini", "codex", "none"))
     ap.add_argument("--no-review", action="store_true")
     ap.add_argument("--rounds", type=int, default=1)
@@ -521,6 +533,7 @@ def main():
         print(__doc__.replace("@OWNER@", OWNER))
         return 0
     QUIET = args.quiet
+    args.lead = norm_agent(args.lead) or None
     cwd = Path(args.dir).resolve()
     if not cwd.is_dir():
         print(f"team: no such folder: {args.dir}", file=sys.stderr)

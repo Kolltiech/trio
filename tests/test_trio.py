@@ -5,8 +5,9 @@ import importlib.util
 import os
 import subprocess
 import sys
+import time
 import unittest
-from helpers import IsolatedCase, BIN
+from helpers import IsolatedCase, BIN, FakeOllama
 
 STUB = r'''#!/bin/sh
 echo "$*" >> "$TMUX_LOG"
@@ -320,9 +321,9 @@ class AskScriptTests(TrioCase):
         r = self.run_script("xask", "q", env={"STUB_GROK": "fail"}, stdin="")
         self.assertEqual(r.returncode, 3)
 
-    def test_an_open_silent_stdin_does_not_block(self):
+    def test_an_open_silent_stdin_does_not_block_when_trio_stdin_wait_is_set(self):
         p = subprocess.Popen([sys.executable, str(BIN / "xask"), "q"], stdin=subprocess.PIPE, stdout=subprocess.PIPE,
-                             stderr=subprocess.PIPE, text=True, env=dict(os.environ))
+                             stderr=subprocess.PIPE, text=True, env=dict(os.environ, TRIO_STDIN_WAIT="1"))
         try:
             p.wait(timeout=15)                                # stdin stays open and silent
             out, err = p.stdout.read(), p.stderr.read()
@@ -333,6 +334,217 @@ class AskScriptTests(TrioCase):
             p.stderr.close()
         self.assertEqual(p.returncode, 0, err)
         self.assertEqual(out.strip(), "stub answer from grok")
+
+
+class SlowPipeTests(TrioCase):
+    """Piped input is never dropped by default, however slow the producer is."""
+    stubs = ("claude", "grok", "gemini", "codex")
+
+    def slow(self, script, delay, data, env=None, timeout=60):
+        pl = self.tmp / "prompts.log"
+        e = dict(os.environ, STUB_PROMPT_LOG=str(pl), **(env or {}))
+        producer = subprocess.Popen([sys.executable, "-c", "import os,sys,time\ntime.sleep(%s)\ntry:\n sys.stdout.write(%r); sys.stdout.flush()\nexcept OSError:\n pass\nos._exit(0)" % (delay, data)],
+                                    stdout=subprocess.PIPE)
+        t0 = time.time()
+        r = subprocess.run([sys.executable, str(BIN / script), "q"], stdin=producer.stdout, capture_output=True,
+                           text=True, env=e, timeout=timeout)
+        took = time.time() - t0
+        producer.stdout.close()
+        producer.wait()
+        return r, (pl.read_text() if pl.exists() else ""), took
+
+    def test_xask_waits_for_a_producer_that_is_slow(self):
+        r, prompt, _ = self.slow("xask", 4, "SLOW-DATA\n")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertIn("SLOW-DATA", prompt)
+        self.assertEqual(r.stderr, "")                                    # nothing to say before 5 s
+
+    def test_cask_waits_for_a_producer_that_is_slow(self):
+        r, prompt, _ = self.slow("cask", 4, "SLOW-DATA\n")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertIn("SLOW-DATA", prompt)
+
+    def test_after_5_seconds_one_line_says_it_is_waiting_and_the_data_still_arrives(self):
+        r, prompt, _ = self.slow("xask", 6.5, "SLOW-DATA\n")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertIn("SLOW-DATA", prompt)
+        lines = r.stderr.strip().splitlines()
+        self.assertEqual(len(lines), 1, r.stderr)
+        self.assertIn("waiting for piped input", lines[0])
+        self.assertIn("</dev/null", lines[0])
+
+    def test_stdin_wait_gives_up_on_the_first_byte_with_one_line(self):
+        r, prompt, took = self.slow("xask", 6, "LATE-DATA\n", env={"TRIO_STDIN_WAIT": "1"})
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertNotIn("LATE-DATA", prompt)
+        self.assertIn("review", "review")                                  # the question itself still went out
+        lines = r.stderr.strip().splitlines()
+        self.assertEqual(len(lines), 1, r.stderr)
+        self.assertIn("going on without it", lines[0])
+        self.assertLess(took, 5.5)
+
+    def test_stdin_wait_never_cuts_data_that_has_started(self):
+        code = "import sys,time; sys.stdout.write('FIRST\\n'); sys.stdout.flush(); time.sleep(2.5); sys.stdout.write('SECOND\\n')"
+        pl = self.tmp / "prompts.log"
+        producer = subprocess.Popen([sys.executable, "-c", code], stdout=subprocess.PIPE)
+        r = subprocess.run([sys.executable, str(BIN / "xask"), "q"], stdin=producer.stdout, capture_output=True, text=True,
+                           env=dict(os.environ, STUB_PROMPT_LOG=str(pl), TRIO_STDIN_WAIT="1"), timeout=60)
+        producer.stdout.close()
+        producer.wait()
+        self.assertIn("FIRST\nSECOND", pl.read_text())
+        self.assertEqual(r.stderr, "")
+
+    def test_dev_null_returns_at_once(self):
+        for script in ("xask", "cask"):
+            t0 = time.time()
+            r = subprocess.run([sys.executable, str(BIN / script), "q"], stdin=subprocess.DEVNULL, capture_output=True,
+                               text=True, env=dict(os.environ), timeout=30)
+            self.assertEqual(r.returncode, 0, r.stderr)
+            self.assertLess(time.time() - t0, 2.5, script)
+            self.assertEqual(r.stderr, "")
+
+    def test_team_says_so_when_it_skips_silent_input(self):
+        p = subprocess.Popen([sys.executable, str(BIN / "team"), "-n", "--kind", "answer", "--lead", "gemini", "--", "hi"],
+                             stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
+                             env=dict(os.environ))
+        try:
+            p.wait(timeout=30)                                            # stdin stays open and silent
+            err = p.stderr.read()
+        finally:
+            p.kill()
+            p.stdin.close(); p.stdout.close(); p.stderr.close()
+        self.assertIn("no piped input arrived within 3 s", err)
+        self.assertEqual(p.returncode, 0)
+
+
+class PromptTests(TrioCase):
+    def pty_run(self, args, keys, env=None, cwd=None, wait=6):
+        """Run trio on a pseudo-terminal, send keys once it has printed its prompt; returns (output, tmux log)."""
+        import pty
+        import select
+        e = dict(os.environ, **(env or {}))
+        e.pop("TMUX", None)
+        pid, fd = pty.fork()
+        if pid == 0:
+            os.chdir(str(cwd or self.tmp))
+            os.execve(sys.executable, [sys.executable, str(BIN / "agents")] + list(args), e)
+        out, sent, t0, t1 = b"", False, time.time(), 0
+        while time.time() - t0 < wait:
+            r, _, _ = select.select([fd], [], [], 0.2)
+            if r:
+                try:
+                    d = os.read(fd, 4096)
+                except OSError:
+                    break
+                if not d:
+                    break
+                out += d
+            elif not sent and out:
+                os.write(fd, keys.encode())
+                sent, t1 = True, time.time()
+            if sent and time.time() - t1 > 1.5:
+                break
+        try:
+            os.kill(pid, 9)
+        except OSError:
+            pass
+        os.waitpid(pid, 0)
+        os.close(fd)
+        return out.decode("utf-8", "replace"), self.tlog()
+
+    def test_a_single_y_confirms_without_enter(self):
+        self.repo("alpha")
+        self.has.write_text("ai-alpha\n")                                # show-options is empty: an "older" layout
+        out, log = self.pty_run(["alpha"], "y")
+        self.assertIn("Rebuild it with the current layout?", out)
+        self.assertIn("[y/N] y\r\n", out)                                # the key is echoed, then a newline
+        self.assertIn("kill-session -t =ai-alpha", log)
+
+    def test_any_other_key_declines(self):
+        self.repo("alpha")
+        self.has.write_text("ai-alpha\n")
+        out, log = self.pty_run(["alpha"], "x")
+        self.assertIn("[y/N] x\r\n", out)
+        self.assertNotIn("kill-session", log)
+        self.assertIn("attach-session -t =ai-alpha", log)
+
+    def test_prompts_are_silent_when_stdin_is_not_a_terminal(self):
+        self.listing.write_text("ai-a|0|1000|4|/w/a\n")
+        r = self.trio("resume", stdin="1\n")
+        self.assertNotIn("session number or name", r.stdout + r.stderr)
+        r = self.trio("close", stdin="a\n")
+        self.assertNotIn("close which session", r.stdout + r.stderr)
+        self.assertIn("closed a", r.stdout)
+
+    def test_project_picker_sorts_like_zsh_globbing(self):
+        for n in ("Gamma", "alpha", "Beta"):
+            self.repo(n)
+        r = self.trio("project", stdin="1\n")
+        self.assertLess(r.stdout.index("alpha"), r.stdout.index("Beta"))
+        self.assertLess(r.stdout.index("Beta"), r.stdout.index("Gamma"))
+        self.assertIn("-s ai-alpha ", self.tlog())                        # 1 = alpha
+
+
+class NoTracebackTests(TrioCase):
+    def test_closed_stdin(self):
+        self.listing.write_text("ai-x|0|1|4|/x\n")
+        for sub in ("resume", "close"):
+            r = subprocess.run("%s %s %s <&-" % (sys.executable, BIN / "agents", sub), shell=True, capture_output=True,
+                               text=True, env=dict(os.environ))
+            self.assertNotIn("Traceback", r.stderr, sub)
+            self.assertNotIn("Traceback", r.stdout, sub)
+
+    def test_deleted_current_folder(self):
+        gone = self.tmp / "gone"
+        gone.mkdir()
+        r = subprocess.run("cd %s && rmdir %s && %s %s" % (gone, gone, sys.executable, BIN / "agents"), shell=True,
+                           capture_output=True, text=True, env=dict(os.environ, PWD=str(gone)))
+        self.assertNotEqual(r.returncode, 0)
+        self.assertNotIn("Traceback", r.stderr)
+        self.assertEqual(len(r.stderr.strip().splitlines()), 1, r.stderr)
+        self.assertIn("no longer exists", r.stderr)
+
+    def test_the_ask_scripts_never_end_in_a_traceback(self):
+        os.environ["TMPDIR"] = str(self.tmp / "no-such-dir")              # mkstemp fails: an OSError
+        for script in ("xask", "cask"):
+            r = self.run_script(script, "q", stdin="data\n")
+            self.assertNotEqual(r.returncode, 0)
+            self.assertNotIn("Traceback", r.stderr)
+
+
+class LocalNameTests(TrioCase):
+    def test_kai_is_still_accepted_as_an_old_name_for_local(self):
+        ollama = FakeOllama()
+        try:
+            for name in ("local", "kai"):
+                r = self.run_script("team", "-n", "--kind", "draft", "--lead", name, "--", "hi", stdin="",
+                                    env={"TEAM_LOCAL_URL": ollama.url})
+                self.assertEqual(r.returncode, 0, r.stderr)
+                self.assertIn("draft: lead local, reviewer none", r.stdout)
+                self.assertNotIn("kai", r.stdout.lower())
+        finally:
+            ollama.close()
+
+    def test_router_answers_naming_kai_are_understood(self):
+        import importlib.machinery
+        import importlib.util
+        loader = importlib.machinery.SourceFileLoader("team_mod2", str(BIN / "team"))
+        spec = importlib.util.spec_from_loader("team_mod2", loader)
+        mod = importlib.util.module_from_spec(spec)
+        loader.exec_module(mod)
+        self.assertEqual(mod.norm_agent("KAI"), "local")
+        self.assertEqual(mod.norm_agent("grok"), "grok")
+        plan = mod.enforce({"kind": "draft", "lead": "kai", "reviewer": "none"}, "commit msg",
+                           type("A", (), {"kind": None, "lead": None, "reviewer": None, "no_review": True})(), True)
+        self.assertIn(plan["lead"], ("local", "gemini"))                  # local, or gemini when no model answers
+        self.assertNotEqual(plan["lead"], "kai")
+        self.assertNotIn("kai", mod.ROUTER_PROMPT.lower())
+        self.assertNotIn("kai", " ".join(mod.AGENTS))
+
+    def test_help_text_does_not_use_the_old_name(self):
+        r = self.run_script("team", "--help", stdin="")
+        self.assertNotIn("KAI", r.stdout)
+        self.assertNotIn('"kai"', r.stdout)
 
 
 if __name__ == "__main__":

@@ -18,7 +18,7 @@
 # A CODEX pane is added when `codex` is installed (middle column under Grok; Gemini and the local model form the
 # right column). Without codex the layout is the classic Claude | Grok / Gemini / local one.
 # Panes whose CLI is not installed start as a plain shell. TRIO_LOCAL_CMD sets the fourth pane's command
-# (default: `kai` if installed, else `lask -i` if a local model answers, else a plain shell).
+# (default: `lask -i` if a local model answers, else a plain shell).
 # Settings live in ${XDG_CONFIG_HOME:-~/.config}/trio/config (see `trio setup`); an environment variable wins.
 #   -w        start Grok and Gemini each in their own new git worktree (use when they will BUILD,
 #             so two agents never edit the same checkout). Without -w they share the checkout: fine
@@ -144,20 +144,64 @@ def logical_pwd():
             return pwd
     except OSError:
         pass
-    return os.getcwd()
+    try:
+        return os.getcwd()
+    except OSError:
+        raise tc.UserError("the current folder no longer exists; cd to a folder that does and try again")
 
 
 def ask(prompt):
-    """One line from the terminal, or None at end of input."""
-    try:
-        return input(prompt)
-    except EOFError:
+    """One line from the terminal, or None at end of input. Like zsh's `read`, the prompt is shown only
+    when stdin is a terminal (on stderr)."""
+    if sys.stdin is None:
         return None
+    if isatty(0):
+        sys.stderr.write(prompt)
+        sys.stderr.flush()
+    try:
+        line = sys.stdin.readline()
+    except (OSError, ValueError, RuntimeError):
+        return None
+    if line == "":
+        return None
+    return line.rstrip("\n")
+
+
+def read_key():
+    """One key without waiting for Enter (zsh's `read -q`); a line of input where there is no terminal."""
+    try:
+        import termios
+        import tty
+        fd = sys.stdin.fileno()
+        old = termios.tcgetattr(fd)
+    except (ImportError, AttributeError, ValueError, OSError):
+        old = None
+    if old is None:
+        line = sys.stdin.readline() if sys.stdin is not None else ""
+        return line[:1] if line else None
+    try:
+        tty.setcbreak(fd)
+        data = os.read(fd, 1)
+    finally:
+        termios.tcsetattr(fd, termios.TCSADRAIN, old)
+    return data.decode("utf-8", "replace") if data else None
 
 
 def yes(prompt):
-    a = ask(prompt)
-    return a is not None and a.strip()[:1] in ("y", "Y")
+    """y/N on one key; the key is echoed and a newline follows, as with zsh's `read -q`."""
+    sys.stderr.write(prompt)
+    sys.stderr.flush()
+    try:
+        key = read_key()
+    except (OSError, ValueError, RuntimeError):
+        key = None
+    if key is None:
+        sys.stderr.write("\n")
+        return False
+    sys.stderr.write(key if key not in ("\r",) else "\n")
+    sys.stderr.write("\n")
+    sys.stderr.flush()
+    return key in ("y", "Y")
 
 
 def isatty(fd):
@@ -246,7 +290,7 @@ def roots():
 def real_dirs(base):
     """Sub-folders of base (not symlinks, no dot-folders), sorted."""
     try:
-        names = sorted(os.listdir(base))
+        names = sorted(os.listdir(base), key=lambda n: (n.lower(), n))
     except OSError:
         return []
     return [n for n in names if not n.startswith(".") and os.path.isdir(os.path.join(base, n))
@@ -373,9 +417,7 @@ def agent_cmd(role, own_worktree):
     elif role == "local":
         c = os.environ.get("TRIO_LOCAL_CMD", "")
         if not c:
-            if shutil.which("kai"):
-                c = "kai"
-            elif lask_available():
+            if lask_available():
                 c = "lask -i"
     return c
 
@@ -856,10 +898,10 @@ def start_session(args):
     if have_codex:
         gemini_pane = split(grok_pane, "-h", "50%")
         codex_pane = split(grok_pane, "-v", "50%")
-        kai_pane = split(gemini_pane, "-v", "50%")
+        local_pane = split(gemini_pane, "-v", "50%")
     else:
         gemini_pane = split(grok_pane, "-v", "66%")
-        kai_pane = split(gemini_pane, "-v", "50%")
+        local_pane = split(gemini_pane, "-v", "50%")
         codex_pane = ""
 
     tmux("set-option", "-t", name, "mouse", "on")
@@ -878,7 +920,7 @@ def start_session(args):
     tmux("set-option", "-p", "-t", gemini_pane, "@label", default_label("gemini"))
     if have_codex:
         tmux("set-option", "-p", "-t", codex_pane, "@label", default_label("codex"))
-    tmux("set-option", "-p", "-t", kai_pane, "@label", default_label("local"))
+    tmux("set-option", "-p", "-t", local_pane, "@label", default_label("local"))
     tmux("set-option", "-p", "-t", team_pane, "@label", default_label("team"))
 
     # roles let `trio layout` find the panes; it then applies the saved (or built-in) arrangement and keeps
@@ -888,7 +930,7 @@ def start_session(args):
     tmux("set-option", "-p", "-t", gemini_pane, "@role", "gemini")
     if have_codex:
         tmux("set-option", "-p", "-t", codex_pane, "@role", "codex")
-    tmux("set-option", "-p", "-t", kai_pane, "@role", "local")
+    tmux("set-option", "-p", "-t", local_pane, "@role", "local")
     tmux("set-option", "-p", "-t", team_pane, "@role", "team")
     apply_layout(name)
 
@@ -904,7 +946,7 @@ def start_session(args):
     if have_codex:
         tmux("send-keys", "-t", codex_pane, "codex" + (" --worktree" if wt else ""), "C-m")
     if local_cmd:
-        tmux("send-keys", "-t", kai_pane, local_cmd, "C-m")
+        tmux("send-keys", "-t", local_pane, local_cmd, "C-m")
 
     # start-up chores are for projects; a plain session has nothing to train on yet
     if not plain:
@@ -957,7 +999,4 @@ def main(argv):
 
 
 if __name__ == "__main__":
-    try:
-        sys.exit(main(sys.argv[1:]))
-    except KeyboardInterrupt:
-        sys.exit(130)
+    tc.run_main(main, "trio", sys.argv[1:])

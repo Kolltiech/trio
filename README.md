@@ -127,10 +127,12 @@ Cursor, in `~/.cursor/mcp.json`:
 
 ```
 codex mcp add trio -- trio-mcp                     # Codex
+grok mcp add trio trio-mcp                         # Grok
 ```
 
-(The Claude Code, Gemini CLI and Codex commands were checked against each CLI's `mcp add --help`; the
-Cursor snippet follows its documented format and was not run here.) Restart the agent afterwards.
+(The Claude Code, Gemini CLI, Codex and Grok commands were checked against each CLI's `mcp add --help`, and
+`grok mcp list` shows the server afterwards; the Cursor snippet follows its documented format and was not run
+here.) Restart the agent afterwards.
 
 ## Training your own local model
 
@@ -259,7 +261,8 @@ as data and never executed. **An environment variable of the same name always wi
 | `TRIO_TEACHERS` | installed ones of grok, gemini, codex, claude | Teachers for `trio train` |
 | `TRIO_TRAIN` | unset (off) | `1` (written by `trio setup --train`) lets sessions train in the background; `0` in the environment forces it off |
 | `TRIO_TRAIN_EVERY_HOURS` | `20` | Minimum gap between automatic runs per repo |
-| `TRIO_LOCAL_CMD` | `kai` if installed, else `lask -i` if a local model answers, else a shell | Fourth pane |
+| `TRIO_LOCAL_CMD` | `lask -i` if a local model answers, else a shell | Command for the fourth (local) pane |
+| `TRIO_STDIN_WAIT` | unset (wait for the end of the input) | Seconds `gask`, `xask` and `cask` wait for the *first byte* of piped input before going on without it (they say so on stderr). Unset or `0`: always read to the end, however slow the producer; after 5 s of silence they print one line saying they are waiting. Once data has started it is always read to the end |
 | `TRIO_GEMINI_APPROVAL` | unset (Gemini asks before each edit or command) | `auto_edit` = the Gemini pane edits files without asking; `yolo` = it runs every tool, shell commands included, without asking. Only choose `yolo` if you are happy for Gemini to run any command your shell can |
 | `TRIO_ON_START` | unset | Command run once in a background `auto` window when a session is created (replaces auto-training) |
 | `TRIO_STATUS` | `1` | `0` = `trio setup` leaves the agents' status rows alone |

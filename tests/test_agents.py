@@ -69,8 +69,8 @@ class AgentsSessionTests(IsolatedCase):
         self.add("lask", '#!/bin/sh\n[ "$1" = "--available" ] && exit 0\nexit 0\n')
         self.assertIn("send-keys -t %5 lask -i C-m", self.start())
         self.log.unlink(); (self.tmp / "tmux.log.n").unlink()
-        self.add("kai", "#!/bin/sh\nexit 0\n")
-        self.assertIn("send-keys -t %5 kai C-m", self.start())
+        self.add("kai", "#!/bin/sh\nexit 0\n")             # a binary called kai is no longer picked up by default
+        self.assertIn("send-keys -t %5 lask -i C-m", self.start())
         self.log.unlink(); (self.tmp / "tmux.log.n").unlink()
         self.assertIn("send-keys -t %5 my-cmd C-m", self.start(TRIO_LOCAL_CMD="my-cmd"))
 

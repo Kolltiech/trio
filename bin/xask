@@ -44,7 +44,7 @@ def main(argv):
             sys.stdin.reconfigure(errors="surrogateescape")
         except (AttributeError, ValueError):
             pass
-        piped = tc.read_piped()
+        piped = tc.read_stdin_all("xask")
         fd, tmp = tempfile.mkstemp(prefix="xask.", dir=os.environ.get("TMPDIR") or tempfile.gettempdir())
         try:
             with os.fdopen(fd, "wb") as f:
@@ -59,7 +59,4 @@ def main(argv):
 
 
 if __name__ == "__main__":
-    try:
-        sys.exit(main(sys.argv[1:]))
-    except KeyboardInterrupt:
-        sys.exit(130)
+    tc.run_main(main, "xask", sys.argv[1:])

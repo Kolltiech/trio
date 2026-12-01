@@ -39,10 +39,11 @@ CONFIG_KEYS = (
     ("TRIO_TEACHERS", "CLIs that grade the local model in `trio train` (comma separated)"),
     ("TRIO_TRAIN", "1 = you agreed that sessions may train the local model (sends short excerpts of tracked files to your teacher CLIs); written by `trio setup --train`"),
     ("TRIO_TRAIN_EVERY_HOURS", "minimum hours between automatic training runs per repo"),
-    ("TRIO_LOCAL_CMD", "command for the fourth pane (default: kai if installed, else lask -i)"),
+    ("TRIO_LOCAL_CMD", "command for the fourth pane (default: lask -i if a local model answers, else a shell)"),
     ("TRIO_STATUS", "1 = show context % and tokens in each agent's status row (set up by `trio setup`)"),
     ("TRIO_LESSONS_MAX_BYTES", "most lesson text injected into a local-model prompt"),
     ("TRIO_MCP_ROOTS", "extra folders (colon separated) the MCP tools may run in, besides where trio-mcp starts"),
+    ("TRIO_STDIN_WAIT", "seconds gask/xask/cask wait for the first byte of piped input before going on without it (unset = wait for the end)"),
     ("TRIO_MCP_TIMEOUT", "seconds a trio-mcp tool call may run before it is stopped"),
 )
 
@@ -211,6 +212,86 @@ def isatty(fd):
         return os.isatty(fd)
     except (OSError, ValueError):
         return False
+
+
+class UserError(Exception):
+    """A problem to tell the user in one plain line (no traceback)."""
+
+
+def run_main(main, prog, argv):
+    """Run main(argv) and exit with its code. Whatever goes wrong ends as one plain line on stderr and a
+    non-zero exit code, never a traceback."""
+    try:
+        rc = main(argv)
+    except KeyboardInterrupt:
+        try:
+            sys.stderr.write("\n")
+        except (OSError, ValueError):
+            pass
+        rc = 130
+    except BrokenPipeError:
+        try:
+            os.dup2(os.open(os.devnull, os.O_WRONLY), sys.stdout.fileno())   # the reader went away (| head)
+        except (OSError, ValueError, AttributeError):
+            pass
+        rc = 0
+    except UserError as e:
+        sys.stderr.write("%s: %s\n" % (prog, e))
+        rc = 1
+    except (OSError, RuntimeError, EOFError) as e:
+        sys.stderr.write("%s: %s\n" % (prog, e))
+        rc = 1
+    sys.exit(rc)
+
+
+def read_stdin_all(prog):
+    """Piped input for the ask scripts. Not a terminal: read to the end, however long the producer takes, so
+    no data is dropped. Nothing after 5 s: say so once on stderr and keep waiting. TRIO_STDIN_WAIT=<seconds>
+    gives up waiting for the FIRST byte after that long (and says so); once data has started it is read to the end."""
+    import select
+    if sys.stdin is None or isatty(0):
+        return ""
+    try:
+        fd = sys.stdin.fileno()
+    except (OSError, ValueError, AttributeError):
+        return ""
+    try:
+        limit = float(os.environ.get("TRIO_STDIN_WAIT", "") or 0)
+    except ValueError:
+        limit = 0
+    chunks, got, noticed, start = [], False, False, time.time()
+    while True:
+        timeout = None
+        if not got:
+            elapsed = time.time() - start
+            waits = []
+            if not noticed:
+                waits.append(5 - elapsed)
+            if limit > 0:
+                waits.append(limit - elapsed)
+            timeout = max(0.0, min(waits)) if waits else None
+        try:
+            ready = select.select([fd], [], [], timeout)[0] if (timeout is not None) else [fd]
+        except (OSError, ValueError):
+            ready = [fd]          # no select on this kind of handle (Windows): just read
+        if not ready:
+            elapsed = time.time() - start
+            if limit > 0 and elapsed >= limit:
+                sys.stderr.write("%s: no piped input arrived within %g s (TRIO_STDIN_WAIT), going on without it\n" % (prog, limit))
+                return ""
+            if not noticed and elapsed >= 5:
+                noticed = True
+                sys.stderr.write("%s: waiting for piped input; press Ctrl-C to stop, or run with </dev/null to skip it\n" % prog)
+            continue
+        try:
+            chunk = os.read(fd, 65536)
+        except OSError:
+            break
+        if not chunk:
+            break
+        got = True
+        chunks.append(chunk)
+    return b"".join(chunks).decode("utf-8", "surrogateescape")
 
 
 def exit_code(rc):

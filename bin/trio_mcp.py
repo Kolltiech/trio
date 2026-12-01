@@ -62,7 +62,7 @@ TOOLS = {
                      "task": {"type": "string", "description": "The task, in plain words."},
                      "cwd": {"type": "string", "description": "Absolute folder of the repo (default: server's folder)."},
                      "kind": {"type": "string", "enum": ["draft", "research", "answer", "review", "build"]},
-                     "lead": {"type": "string", "enum": ["claude", "grok", "gemini", "codex", "kai"]},
+                     "lead": {"type": "string", "enum": ["claude", "grok", "gemini", "codex", "local", "kai"]},
                      "reviewer": {"type": "string", "enum": ["claude", "grok", "gemini", "codex", "none"]}},
                   "required": ["task"]}),
 }

@@ -76,6 +76,8 @@ class LiveViewTests(unittest.TestCase):
         screen = self.t("capture-pane", "-p", "-t", pid)
         self.assertIn("asked from the claude pane", screen)
         self.assertTrue(self.wait(lambda: self.grok_slot()[0] == self.grok), "the interactive agent did not return")
+        # the "last: ..." label is written a moment after the pane is back: wait for it instead of racing it
+        self.wait(lambda: "last: ✓" in self.grok_slot()[2], 5)
         _, live, label = self.grok_slot()
         self.assertFalse(live)
         self.assertIn("last: ✓ review this diff", label)

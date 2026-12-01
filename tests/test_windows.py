@@ -950,7 +950,9 @@ class PlantedProgramTests(IsolatedCase):
             shutil.copy(str(exe), str(proj / "node.com"))
         env = dict(os.environ, PATH=os.pathsep.join([str(npm), os.environ["PATH"], os.path.dirname(node)]),
                    WT_LOG=str(self.tmp / "wt.log"), TRIO_REPOS=str(self.tmp))
-        env.pop("NoDefaultCurrentDirectoryInExePath", None)
+        # (Windows upper-cases the names in os.environ: remove the variable whatever its spelling)
+        env = {k: v for k, v in env.items() if k.upper() != "NODEFAULTCURRENTDIRECTORYINEXEPATH"}
+        self.assertFalse([k for k in env if k.upper() == "NODEFAULTCURRENTDIRECTORYINEXEPATH"])
         r = subprocess.run([sys.executable, str(BIN / "agents"), str(proj)], capture_output=True, text=True,
                            stdin=subprocess.DEVNULL, env=env, timeout=60)
         self.assertEqual(r.returncode, 0, r.stderr)
@@ -991,7 +993,7 @@ class PlantedProgramTests(IsolatedCase):
         self.assertEqual(r.returncode, 0, r.stderr)
         code = "import os, sys; sys.path.insert(0, %r); import trio_common; print(os.environ.get('NoDefaultCurrentDirectoryInExePath'))" % str(BIN)
         out = subprocess.run([sys.executable, "-c", code], capture_output=True, text=True, env={k: v for k, v in os.environ.items()
-                             if k != "NoDefaultCurrentDirectoryInExePath"}, timeout=60)
+                             if k.upper() != "NODEFAULTCURRENTDIRECTORYINEXEPATH"}, timeout=60)
         self.assertEqual(out.stdout.strip(), "1")
 
 

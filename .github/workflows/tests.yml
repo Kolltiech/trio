@@ -97,7 +97,7 @@ jobs:
           if ($LASTEXITCODE -ne 0) { throw "trio help failed" }
           foreach ($sub in 'resume', 'close', 'layout', 'live', 'swap', 'save') {
             python bin\agents $sub 2>$null
-            if ($LASTEXITCODE -ne 1) { throw "trio $sub: expected exit code 1, got $LASTEXITCODE" }
+            if ($LASTEXITCODE -ne 1) { throw "trio ${sub}: expected exit code 1, got $LASTEXITCODE" }
           }
           # without Windows Terminal on PATH: one plain sentence, exit 1
           $git = Split-Path (Get-Command git).Source

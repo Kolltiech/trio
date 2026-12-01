@@ -82,8 +82,13 @@ class StdinReaderTests(unittest.TestCase):
     def run_reader(self, delay, payload, env=None, second_delay=0.0):
         code = ("import sys; sys.path.insert(0, %r); import trio_common as tc; "
                 "sys.stdout.write(tc.read_stdin_all('p', threaded=True))" % str(BIN))
-        producer = ("import sys, time; time.sleep(%r); sys.stdout.write(%r); sys.stdout.flush(); time.sleep(%r); "
-                    "sys.stdout.write('TAIL')" % (delay, payload, second_delay))
+        d = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, d, True)
+        data_file = os.path.join(d, "payload")
+        with open(data_file, "w", encoding="utf-8", newline="") as fh:
+            fh.write(payload)
+        producer = ("import sys, time; time.sleep(%r); sys.stdout.write(open(%r, encoding='utf-8', newline='').read()); "
+                    "sys.stdout.flush(); time.sleep(%r); sys.stdout.write('TAIL')" % (delay, data_file, second_delay))
         prod = subprocess.Popen([sys.executable, "-c", producer], stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)
         r = subprocess.run([sys.executable, "-c", code], stdin=prod.stdout, capture_output=True, text=True,
                            env=dict(os.environ, **(env or {})), timeout=60)

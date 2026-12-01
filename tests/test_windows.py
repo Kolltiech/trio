@@ -975,6 +975,9 @@ class PlantedProgramTests(IsolatedCase):
         claude = [p for p in panes if "claude" in p[-1].lower() or any("claude" in x.lower() for x in p)][0]
         bare = [claude[0], "/d", "/c"] + claude[5:]
         ctl = subprocess.run(bare, cwd=str(proj), env=env, capture_output=True, text=True, stdin=subprocess.DEVNULL, timeout=60)
+        w = subprocess.run([claude[0], "/d", "/c", "where node & node --version"], cwd=str(proj), env=env, capture_output=True, text=True,
+                           stdin=subprocess.DEVNULL, timeout=60)
+        print("\nCONTROL DIAG where/node: rc=%s out=%r err=%r marker=%s" % (w.returncode, w.stdout[:400], w.stderr[:200], marker.exists()))
         self.assertTrue(marker.exists(), "control: the planted node should run without the pane's own variable: %r rc=%s out=%r err=%r files=%r env=%r"
                         % (bare, ctl.returncode, ctl.stdout[-300:], ctl.stderr[-300:], sorted(os.listdir(str(proj))),
                            env.get("NoDefaultCurrentDirectoryInExePath")))

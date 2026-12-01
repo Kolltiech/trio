@@ -1,7 +1,7 @@
 import importlib.machinery
 import importlib.util
 import os
-import shutil
+import sys
 import subprocess
 import unittest
 from helpers import IsolatedCase, BIN, FakeOllama, make_stubs
@@ -47,13 +47,13 @@ class CodexCommandTests(CodexCase):
         self.assertIn("not installed", tc.oneshot("codex", "q", self.tmp, 30)[1])
 
     def test_cask_helper(self):
-        r = subprocess.run([shutil.which("zsh"), str(BIN / "cask"), "hello there"], capture_output=True, text=True,
+        r = subprocess.run([sys.executable, str(BIN / "cask"), "hello there"], capture_output=True, text=True,
                            stdin=subprocess.DEVNULL, env=dict(os.environ), timeout=30)
         self.assertEqual(r.stdout.strip(), "stub answer from codex", r.stderr)
         line = self.logged().strip().splitlines()[-1]
         self.assertIn("exec -s read-only --skip-git-repo-check --ephemeral", line)
         self.assertNotIn("hello there", line)
-        h = subprocess.run([shutil.which("zsh"), str(BIN / "cask"), "--help"], capture_output=True, text=True)
+        h = subprocess.run([sys.executable, str(BIN / "cask"), "--help"], capture_output=True, text=True)
         self.assertIn("read-only", h.stdout)
 
 
@@ -168,7 +168,7 @@ class CodexLayoutTests(CodexCase):
     def start(self, *extra):
         e = dict(os.environ)
         e.pop("TMUX", None)
-        r = subprocess.run([shutil.which("zsh"), str(BIN / "agents"), *extra, str(self.repo)], capture_output=True,
+        r = subprocess.run([sys.executable, str(BIN / "agents"), *extra, str(self.repo)], capture_output=True,
                            text=True, env=e, stdin=subprocess.DEVNULL, timeout=60)
         self.assertEqual(r.returncode, 0, r.stderr)
         return self.log.read_text()

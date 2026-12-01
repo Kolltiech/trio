@@ -1,6 +1,6 @@
 """Session logic of bin/agents, driven with a stub tmux so no real session is ever created."""
 import os
-import shutil
+import sys
 import subprocess
 import unittest
 from helpers import IsolatedCase, BIN
@@ -22,7 +22,7 @@ class AgentsSessionTests(IsolatedCase):
 
     def setUp(self):
         super().setUp()
-        self.zsh = shutil.which("zsh")
+        self.zsh = sys.executable
         self.log = self.tmp / "tmux.log"
         self.add("tmux", TMUX_STUB)
         os.environ["TMUX_LOG"] = str(self.log)

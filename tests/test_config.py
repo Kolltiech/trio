@@ -33,16 +33,18 @@ class ConfigTests(IsolatedCase):
         self.assertEqual(cfg["TEAM_OWNER"], f"$(touch {marker})")
         self.assertFalse(marker.exists())
 
-    def test_config_is_never_executed_zsh(self):
+    def test_config_is_never_executed_by_the_scripts(self):
+        # the ask scripts load the same settings file: values are data, PATH cannot be set, the environment wins
         marker = self.tmp / "PWNED"
         self.write(f"TEAM_OWNER=$(touch {marker})\nPATH=/evil\nGASK_MODEL=fromfile\nXASK_MODEL=fromfile\n")
-        loader = subprocess.run(["sed", "-n", "/^trio_load_config() {/,/^}/p", str(BIN / "gask")],
-                                capture_output=True, text=True).stdout
-        script = loader + '\ntrio_load_config\nprint -r -- "[$TEAM_OWNER][$GASK_MODEL][${PATH[1,5]}]"\n'
-        env = dict(os.environ, GASK_MODEL="fromenv")
-        r = subprocess.run(["zsh", "-c", script], capture_output=True, text=True, env=env)
+        r = self.run_script("gask", "hi", env={"GASK_MODEL": "fromenv"}, stdin="")
         self.assertEqual(r.returncode, 0, r.stderr)
-        self.assertIn(f"[$(touch {marker})][fromenv][{os.environ['PATH'][:5]}]", r.stdout)
+        line = (self.tmp / "stub.log").read_text().strip().splitlines()[-1]
+        self.assertIn("-m fromenv", line)
+        self.assertFalse(marker.exists())
+        r = self.run_script("xask", "hi", stdin="")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertIn("-m fromfile", (self.tmp / "stub.log").read_text().strip().splitlines()[-1])
         self.assertFalse(marker.exists())
 
     def test_missing_file_is_fine(self):
@@ -55,10 +57,15 @@ class ConfigTests(IsolatedCase):
 
 class SyntaxTests(unittest.TestCase):
     def test_shell_syntax(self):
-        for cmd in (["sh", "-n", str(ROOT / "install.sh")], ["/bin/bash", "-n", str(ROOT / "install.sh")],
-                    ["zsh", "-n", str(BIN / "agents")], ["zsh", "-n", str(BIN / "gask")],
-                    ["zsh", "-n", str(BIN / "xask")]):
+        for cmd in (["sh", "-n", str(ROOT / "install.sh")], ["/bin/bash", "-n", str(ROOT / "install.sh")]):
             self.assertEqual(subprocess.run(cmd, capture_output=True).returncode, 0, cmd)
+
+    def test_python_scripts_compile_and_no_zsh_is_needed(self):
+        for name in ("agents", "gask", "xask", "cask"):
+            src = (BIN / name).read_text(encoding="utf-8")
+            compile(src, name, "exec")                                   # syntax check
+            self.assertEqual(src.splitlines()[0], "#!/usr/bin/env python3", name)
+            self.assertNotIn("zsh", src.splitlines()[0])
 
 
 if __name__ == "__main__":

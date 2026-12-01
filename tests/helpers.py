@@ -1,6 +1,8 @@
 """Test helpers: isolated environment, stub cloud CLIs, a fake Ollama endpoint. Standard library only."""
+import atexit
 import json
 import os
+import shutil
 import stat
 import subprocess
 import sys
@@ -72,6 +74,39 @@ else:
 '''
 
 
+_SYSTEM_PATH = []
+
+
+def system_path():
+    """PATH for the isolated tests: the system tools, but never a real tmux. Where tmux lives in /usr/bin
+    (most Linux), a private folder of links to everything else in /usr/bin and /bin stands in for them,
+    so a test that expects 'no tmux' sees none and tests that want tmux put a stub first."""
+    if not _SYSTEM_PATH:
+        plain = "/usr/bin:/bin"
+        if not shutil.which("tmux", path=plain):
+            _SYSTEM_PATH.append(plain)
+        else:
+            shadow = tempfile.mkdtemp(prefix="trio-syspath-")
+            atexit.register(shutil.rmtree, shadow, True)
+            seen = set()
+            for d in plain.split(":"):
+                try:
+                    names = sorted(os.listdir(d))
+                except OSError:
+                    continue
+                for n in names:
+                    p = os.path.join(d, n)
+                    if n == "tmux" or n in seen or not os.access(p, os.X_OK) or os.path.isdir(p):
+                        continue
+                    seen.add(n)
+                    try:
+                        os.symlink(p, os.path.join(shadow, n))
+                    except OSError:
+                        pass
+            _SYSTEM_PATH.append(shadow)
+    return _SYSTEM_PATH[0]
+
+
 def make_stubs(dirpath, names=("claude", "grok", "gemini")):
     for n in names:
         p = Path(dirpath) / n
@@ -132,7 +167,7 @@ class IsolatedCase(unittest.TestCase):
                 del os.environ[k]
         os.environ["XDG_CONFIG_HOME"] = str(self.cfg)
         os.environ["XDG_DATA_HOME"] = str(self.data)
-        os.environ["PATH"] = f"{self.stubdir}:/usr/bin:/bin"
+        os.environ["PATH"] = f"{self.stubdir}:{system_path()}"
         os.environ["TRIO_MCP_ROOTS"] = str(self.tmp)       # tool calls may use the temp repos
         os.environ["STUB_LOG"] = str(self.tmp / "stub.log")
         # status-row edits must never reach a real ~/.claude, ~/.grok, ~/.codex or ~/.gemini

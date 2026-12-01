@@ -1,11 +1,13 @@
 # trio
 
+[![tests](https://github.com/Kolltiech/trio/actions/workflows/tests.yml/badge.svg)](https://github.com/Kolltiech/trio/actions/workflows/tests.yml)
+
 Run Claude Code, Grok Build, Gemini CLI and Codex side by side in one terminal, hand them a task with one
 command, let them call each other as MCP tools, and teach a free local model about your repo.
 
 You bring the CLIs (already logged in to your own accounts). trio is glue: a tmux layout, a task
 router, an MCP server and a small lesson memory for a local Ollama model. It has no servers, no
-accounts and no dependencies beyond Python 3, zsh and tmux.
+accounts and no dependencies beyond Python 3 and tmux.
 
 ## Quick start
 
@@ -38,7 +40,7 @@ type part of a name to narrow it. Moving a session to another project restarts t
 keep running when you close the terminal or press `Ctrl-b d`, so `trio resume` brings one back and
 `trio close` ends the ones you are done with.
 
-Needs macOS or Linux, `python3` (3.9+), `zsh`, `git`, [tmux](https://github.com/tmux/tmux) and at
+Needs macOS, Linux or Windows with WSL2 (see [Windows](#windows)), `python3` (3.9+), `git`, [tmux](https://github.com/tmux/tmux) and at
 least one of the `claude`, `grok`, `gemini` and `codex` CLIs. [Ollama](https://ollama.com) is optional and adds
 a free local model. Missing CLIs are skipped.
 
@@ -47,6 +49,22 @@ Codex installs with `brew install --cask codex` or `npm i -g @openai/codex`; `tr
 Install from a checkout instead: `git clone https://github.com/Kolltiech/trio && cd trio && ./install.sh`.
 Scripts go to `~/.local/bin` (set `TRIO_BIN_DIR` to change it); the installer says so if that folder is
 not on your PATH. Running it again updates.
+
+## Windows
+
+trio runs on Windows inside WSL2, the Linux layer Microsoft ships with Windows 10 and 11. Native Windows
+(PowerShell, `cmd`) is not supported yet: sessions need tmux, which Windows does not have, so `trio` there
+prints a short message pointing you here.
+
+1. In an administrator PowerShell, run `wsl --install -d Ubuntu`, restart if asked, and open the Ubuntu app.
+2. Inside Ubuntu, install the basics: `sudo apt update && sudo apt install -y tmux git python3 curl`.
+3. Install the agent CLIs you use (`claude`, `grok`, `gemini`, `codex`) inside Ubuntu too, following each one's
+   Linux instructions, and log in there. CLIs installed on the Windows side are not visible to trio.
+4. Run the same installer as everywhere else, still inside Ubuntu:
+   `curl -fsSL https://raw.githubusercontent.com/Kolltiech/trio/main/install.sh | sh`, then `trio setup` and `trio`.
+
+Keep your repos on the Linux side (`~/code`, not `/mnt/c/...`): it is much faster, and `trio my-app` looks in
+`~/code` by default. The tests run on Windows this way in CI: the whole suite inside WSL2 Ubuntu.
 
 ## Commands
 

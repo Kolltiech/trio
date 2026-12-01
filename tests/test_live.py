@@ -1,6 +1,8 @@
 """trio-live: a background call shows up in that agent's pane. Runs on a private tmux server only."""
 import os
+import shlex
 import shutil
+import sys
 import subprocess
 import tempfile
 import time
@@ -10,7 +12,7 @@ from pathlib import Path
 BIN = Path(__file__).resolve().parent.parent / "bin"
 
 
-@unittest.skipUnless(shutil.which("tmux") and shutil.which("zsh"), "tmux and zsh are needed")
+@unittest.skipUnless(shutil.which("tmux"), "tmux is needed")
 class LiveViewTests(unittest.TestCase):
     def setUp(self):
         self.tmp = Path(tempfile.mkdtemp(prefix="trio-live-"))
@@ -57,7 +59,7 @@ class LiveViewTests(unittest.TestCase):
 
     def ask(self):
         self.t("send-keys", "-t", self.claude,
-               f"{self.env} zsh {BIN / 'xask'} 'review this diff' > {self.out} 2>/dev/null", "C-m")
+               f"{self.env} {shlex.quote(sys.executable)} {BIN / 'xask'} 'review this diff' > {self.out} 2>/dev/null", "C-m")
 
     def test_call_is_shown_then_the_agent_comes_back(self):
         self.ask()
@@ -95,7 +97,7 @@ class LiveViewTests(unittest.TestCase):
                    XDG_CONFIG_HOME=str(self.tmp / "cfg"))
         env.pop("TMUX_PANE", None)
         env.pop("TMUX", None)
-        r = subprocess.run(["zsh", str(BIN / "xask"), "hello"], capture_output=True, text=True, env=env,
+        r = subprocess.run([sys.executable, str(BIN / "xask"), "hello"], capture_output=True, text=True, env=env,
                            stdin=subprocess.DEVNULL, timeout=30)
         self.assertEqual(r.stdout.strip(), "STUB-GROK-ANSWER")
 

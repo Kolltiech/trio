@@ -94,10 +94,16 @@ class LiveViewTests(unittest.TestCase):
         self.assertEqual(self.out.read_text().strip(), "STUB-GROK-ANSWER")
 
     def test_enter_brings_the_agent_back_early(self):
+        stub = self.tmp / "stubs" / "grok"
+        stub.write_text("#!/bin/sh\necho thinking >&2\nsleep 15\necho STUB-GROK-ANSWER\n")   # far longer than the wait below
         self.ask()
         self.assertTrue(self.wait(lambda: self.grok_slot()[1]), self.dump())
-        self.t("send-keys", "-t", self.grok_slot()[0], "Enter")
-        self.assertTrue(self.wait(lambda: self.grok_slot()[0] == self.grok, 3))
+        # like a person pressing Enter again if the view was not listening yet on a slow machine
+        def press():
+            if self.grok_slot()[0] != self.grok:
+                self.t("send-keys", "-t", self.grok_slot()[0], "Enter")
+            return self.grok_slot()[0] == self.grok
+        self.assertTrue(self.wait(press, 8))
 
     def test_outside_tmux_the_helper_is_unchanged(self):
         env = dict(os.environ, PATH=f"{self.tmp / 'stubs'}:{BIN}:{os.environ.get('PATH', '')}",

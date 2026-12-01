@@ -779,7 +779,8 @@ class ShimTests(IsolatedCase):
                     if delivered != [arg]:
                         report.append("%s mangles %r into %r before the launcher is reached" % (cname, arg, delivered))
                 else:
-                    report.append("%s: %r not delivered at all (caller's own parsing)" % (cname, arg))
+                    report.append("%s: %r not delivered at all (caller's own parsing) rc=%s out=%r err=%r" % (
+                        cname, arg, got.returncode, got.stdout[:80], got.stderr[:200]))
                 if caller_ran_it:
                     report.append("%s itself executes the injected command in %r (before any launcher)" % (cname, arg))
         print("\nCALLER REPORT\n" + "\n".join(sorted(set(report))))

@@ -23,8 +23,9 @@ class LiveViewTests(unittest.TestCase):
         (stubs / "grok").write_text("#!/bin/sh\necho thinking >&2\nsleep 2\necho STUB-GROK-ANSWER\n")
         (stubs / "grok").chmod(0o755)
         # set on the command itself: a pane's shell start-up files may reset PATH
-        self.env = (f"env PATH={stubs}:{BIN}:{os.environ.get('PATH', '')} XDG_STATE_HOME={self.tmp / 'state'} "
-                    f"XDG_CONFIG_HOME={self.tmp / 'cfg'} TRIO_LIVE_LINGER=1")
+        q = shlex.quote                                    # a PATH with spaces or brackets (WSL inherits Windows') must survive the pane's shell
+        self.env = (f"env PATH={q(f'{stubs}:{BIN}:' + os.environ.get('PATH', ''))} XDG_STATE_HOME={q(str(self.tmp / 'state'))} "
+                    f"XDG_CONFIG_HOME={q(str(self.tmp / 'cfg'))} TRIO_LIVE_LINGER=1")
         self.claude = self.t("new-session", "-d", "-s", "s", "-n", "agents", "-x", "160", "-y", "40",
                              "-P", "-F", "#{pane_id}", "sh")
         self.grok = self.t("split-window", "-t", self.claude, "-h", "-P", "-F", "#{pane_id}",

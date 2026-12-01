@@ -742,7 +742,9 @@ class ShimTests(IsolatedCase):
             out[name] = (lambda exe: lambda prog, arg: dict(args=[exe, "-NoProfile", "-Command", "& " + " ".join(
                 "'%s'" % x.replace("'", "''") for x in prog + [arg])]))(exe)
         if bash and os.path.exists(bash):
-            out["git-bash"] = lambda prog, arg: dict(args=[bash, "-c", '"$@"', "_"] + [x.replace("\\", "/") for x in prog] + [arg])   # (bash needs C:/ paths)
+            runner = self.tmp / "run.sh"
+            runner.write_bytes(b'"$@"\n')                      # a script file: no quotes for Python to escape on the bash command line
+            out["git-bash"] = lambda prog, arg: dict(args=[bash, str(runner).replace("\\", "/")] + [x.replace("\\", "/") for x in prog] + [arg])   # (bash needs C:/ paths)
         return out
 
     def test_hostile_arguments_through_every_caller(self):

@@ -14,6 +14,8 @@
 #   trio my-repo     the project with that name (or starting with it) under $TRIO_REPOS
 #                   (default ~/Documents/GitHub:~/code:~/src:~/Developer); rejoins its session if one is running
 #   trio resume     running sessions, pick one to go back to · trio close ends one
+#   trio rename <name>  give the session a name (shown in resume/close/welcome and the status bar; `trio rename`
+#                   shows it, `trio rename --clear` removes it; trio resume/close accept it too)
 # One tmux window with Claude, Grok, Gemini, a local-model pane and a TEAM command strip, all in <dir>.
 # A CODEX pane is added when `codex` is installed (middle column under Grok; Gemini and the local model form the
 # right column). Without codex the layout is the classic Claude | Grok / Gemini / local one.
@@ -60,6 +62,7 @@ START
   trio project              inside a session: pick a project, every agent moves there
   trio resume               list running sessions and go back to one
   trio close                end this session (or: trio close <name> · trio close --all)
+  trio rename <name>        give this session a name (shown in resume, close, welcome and the status bar)
   trio -w                   give the other agents their own git worktrees (use when they will edit)
   trio --fresh              close this folder's session and start a new one
   trio --new <name>         a second session for a project that is already open
@@ -395,12 +398,34 @@ def pick_project():
 
 # ---------- agents, labels, start-up chores -------------------------------------------------------
 
-def agent_cmd(role, own_worktree):
-    """The command that starts that agent, or ''."""
+_CLAUDE_NAME_FLAG = []
+
+
+def claude_takes_name():
+    """True when the installed Claude Code has -n/--name (asked once per run, 5 s at most; any failure = no)."""
+    if not _CLAUDE_NAME_FLAG:
+        ok = False
+        exe = shutil.which("claude")
+        if exe:
+            try:
+                p = subprocess.run([exe, "--help"], stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
+                                   stderr=subprocess.STDOUT, universal_newlines=True, timeout=5)
+                ok = p.returncode == 0 and re.search(r"(^|\s)(-n,\s*)?--name[\s=<\[]", p.stdout or "") is not None
+            except (OSError, subprocess.SubprocessError, ValueError):
+                ok = False
+        _CLAUDE_NAME_FLAG.append(ok)
+    return _CLAUDE_NAME_FLAG[0]
+
+
+def agent_cmd(role, own_worktree, project=None):
+    """The command that starts that agent, or ''. `project` (a folder name) names Claude's own session after
+    the project, when the installed Claude supports it and TRIO_NAME_AGENTS is not 0."""
     c = ""
     if role == "claude":
         if shutil.which("claude"):
             c = "claude"
+            if project and not tc.truthy_off(os.environ.get("TRIO_NAME_AGENTS", "1")) and claude_takes_name():
+                c = "claude -n " + shlex.quote(project.lstrip("-") or "project")
     elif role == "grok":
         if shutil.which("grok"):
             c = "grok -w" if own_worktree else "grok"
@@ -470,21 +495,21 @@ def on_start(session, directory):
 # ---------- sessions ------------------------------------------------------------------------------
 
 def sessions():
-    """trio sessions: (name, folder, clients attached, created epoch). tmux turns tabs in -F output into
+    """trio sessions: (name, folder, clients attached, created epoch, display name). tmux turns tabs in -F output into
     underscores, so split on '|' and keep the folder last."""
     rows = []
     _, listing = tmux("list-sessions", "-F",
-                      "#{session_name}|#{session_attached}|#{session_created}|#{@trio_layout}|#{@trio_dir}", quiet=True)
+                      "#{session_name}|#{session_attached}|#{session_created}|#{@trio_layout}|#{@trio_name}|#{@trio_dir}", quiet=True)
     for line in listing.splitlines():
         if not line:
             continue
-        parts = line.split("|", 4) + [""] * 5
-        n, a, c, layout, d = parts[:5]
+        parts = line.split("|", 5) + [""] * 6
+        n, a, c, layout, shown, d = parts[:6]
         if not (layout or n.startswith("ai-")):
             continue
         if not d:
             d = tmux_out("display-message", "-p", "-t", "=%s:" % n, "#{pane_current_path}")
-        rows.append((n, d, a, c))
+        rows.append((n, d, a, c, shown or strip_ai(n)))
     return rows
 
 
@@ -508,21 +533,27 @@ def current_session():
 
 
 def list_sessions(show=True):
-    """Prints a numbered table; returns the session names in that order."""
+    """Prints a numbered table (the display name is the project folder unless `trio rename` set one);
+    returns the session rows in that order."""
     now = int(time.time())
     here = current_session()
-    names = []
-    for i, (n, d, a, c) in enumerate(sessions(), 1):
-        names.append(n)
+    rows = sessions()
+    for i, (n, d, a, c, shown) in enumerate(rows, 1):
         note = " · this one" if n == here else (" · on screen" if as_int(a) else "")
         if show:
-            out("  %2d  %-24s %-34s %s%s" % (i, n[3:] if n.startswith("ai-") else n, tilde(d),
-                                              "open " + age(now - as_int(c)), note))
-    return names
+            out("  %2d  %-24s %-34s %s%s" % (i, shown, tilde(d), "open " + age(now - as_int(c)), note))
+    return rows
 
 
 def strip_ai(n):
     return n[3:] if n.startswith("ai-") else n
+
+
+def shown_name(rows, name):
+    for r in rows:
+        if r[0] == name:
+            return r[4]
+    return strip_ai(name)
 
 
 def project_cmd(args):
@@ -576,7 +607,7 @@ def project_cmd(args):
         tmux("respawn-pane", "-k", "-c", d, "-t", pane)
         tmux("set-option", "-p", "-t", pane, "@label", default_label(role))
         tmux("set-option", "-p", "-u", "-t", pane, "@label0", quiet=True)
-        c = agent_cmd(role, wt)
+        c = agent_cmd(role, wt, os.path.basename(d.rstrip("/")))
         if c:
             tmux("send-keys", "-t", pane, c, "C-m")
 
@@ -614,24 +645,24 @@ def is_git_work_tree(d):
         return False
 
 
-def pick_session(names, choice):
-    """A session by number, exact name, name without 'ai-', or unique-ish prefix; '' when none."""
-    target = ""
-    if choice.isdigit() and 1 <= int(choice) <= len(names):
-        return names[int(choice) - 1]
-    for n in names:
-        if n == choice or strip_ai(n) == choice:
-            target = n
-    if not target:
-        for n in names:
-            if strip_ai(n).startswith(choice):
-                return n
-    return target
+def find_session(rows, choice):
+    """(session name, None) for a number, an exact name (tmux name, name without 'ai-', or display name),
+    else a unique prefix of the last two; (None, message) when there is none or it is ambiguous."""
+    names = [r[0] for r in rows]
+    if choice.isdigit() and 1 <= int(choice) <= len(rows):
+        return names[int(choice) - 1], None
+    exact = [r[0] for r in rows if choice in (r[0], strip_ai(r[0]), r[4])]
+    found = exact or [r[0] for r in rows if strip_ai(r[0]).startswith(choice) or r[4].startswith(choice)]
+    if len(found) == 1:
+        return found[0], None
+    if not found:
+        return None, "trio: no session '%s'" % choice
+    return None, "trio: '%s' matches several sessions: %s" % (choice, ", ".join(shown_name(rows, n) for n in found))
 
 
 def resume_cmd(args):
-    names = list_sessions()
-    if not names:
+    rows = list_sessions()
+    if not rows:
         out("no trio sessions are running. Start one with: trio")
         return 0
     if args:
@@ -642,9 +673,9 @@ def resume_cmd(args):
             return 0
     if not choice:
         return 0
-    target = pick_session(names, choice)
+    target, problem = find_session(rows, choice)
     if not target:
-        err("trio: no session '%s'" % choice)
+        err(problem)
         return 1
     if os.environ.get("TMUX"):
         return tmux("switch-client", "-t", "=" + target)[0]
@@ -656,51 +687,84 @@ def close_cmd(args):
     arg = args[0] if args else ""
     targets = []
     if arg == "--all":
-        names = list_sessions()
-        if not names:
+        rows = list_sessions()
+        if not rows:
             out("no trio sessions are running")
             return 0
-        targets = list(names)
+        targets = [r[0] for r in rows]
     elif arg:
-        names = list_sessions(show=False)
-        for n in names:
-            if n == arg or strip_ai(n) == arg:
-                targets = [n]
-        if arg.isdigit() and 1 <= int(arg) <= len(names):
-            targets = [names[int(arg) - 1]]
-        if not targets:
-            err("trio: no session '%s' (see: trio resume)" % arg)
+        rows = list_sessions(show=False)
+        target, problem = find_session(rows, arg)
+        if not target:
+            err(problem + (" (see: trio resume)" if problem.endswith("'" + arg + "'") else ""))
             return 1
+        targets = [target]
     elif here:
+        rows = sessions()
         targets = [here]
     else:
-        names = list_sessions()
-        if not names:
+        rows = list_sessions()
+        if not rows:
             out("no trio sessions are running")
             return 0
         choice = ask("close which session? number, name, or 'all' (Enter cancels): ")
         if not choice:
             return 0
         if choice == "all":
-            targets = list(names)
-        elif choice.isdigit() and 1 <= int(choice) <= len(names):
-            targets = [names[int(choice) - 1]]
+            targets = [r[0] for r in rows]
         else:
-            for n in names:
-                if n == choice or strip_ai(n) == choice:
-                    targets = [n]
-        if not targets:
-            err("trio: no session '%s'" % choice)
-            return 1
+            target, problem = find_session(rows, choice)
+            if not target:
+                err(problem)
+                return 1
+            targets = [target]
     if isatty(0):
-        if not yes("Close %s? This ends the agents running there. [y/N] " % ", ".join(strip_ai(t) for t in targets)):
+        if not yes("Close %s? This ends the agents running there. [y/N] " % ", ".join(shown_name(rows, t) for t in targets)):
             return 0
     for n in targets:
         if n != here and tmux("kill-session", "-t", "=" + n)[0] == 0:
-            out("closed " + strip_ai(n))
+            out("closed " + shown_name(rows, n))
     for n in targets:
         if n == here:
             tmux("kill-session", "-t", "=" + n)
+    return 0
+
+
+MAX_NAME = 40
+
+
+def clean_name(text):
+    """A display name: no control characters, no '|' (the session listing is split on it), at most 40 characters."""
+    text = "".join(" " if (ord(c) < 32 or ord(c) == 127) else c for c in text).replace("|", "-")
+    return " ".join(text.split())[:MAX_NAME].strip()
+
+
+def rename_cmd(args):
+    """trio rename [name | --clear]: a display name for this session (the tmux session keeps its name)."""
+    if not os.environ.get("TMUX") or not tmux_out("show-options", "-qv", "-t", "=%s:" % current_session(), "@trio_layout"):
+        err("trio rename: run it inside a trio session")
+        return 1
+    session = current_session()
+    target = "=%s:" % session
+    if not args:
+        current = tmux_out("show-options", "-qv", target, "@trio_name")
+        out(current or strip_ai(session))
+        return 0
+    if args == ["--clear"]:
+        tmux("set-option", "-u", "-t", target, "@trio_name")
+        tmux("set-option", "-u", "-t", target, "status-left")
+        tmux("set-option", "-u", "-t", target, "status-left-length")
+        out("name cleared: this session shows its project folder again")
+        return 0
+    name = clean_name(" ".join(args))
+    if not name:
+        err("trio rename: that name is empty after removing control characters")
+        return 1
+    tmux("set-option", "-t", target, "@trio_name", name)
+    tmux("set-option", "-t", target, "status-left-length", "60")
+    tmux("set-option", "-t", target, "status-left", "[%s] " % name.replace("#", "##"))
+    out("this session is now called '%s' (trio resume and trio close accept it). "
+        "Running agents keep their own names; in Claude Code, type /rename %s to match." % (name, name))
     return 0
 
 
@@ -711,11 +775,12 @@ def welcome():
         session = tmux_out("display-message", "-p", "#{session_name}")
         plain = tmux_out("show-options", "-qv", "-t", "=%s:" % session, "@trio_plain")
     others = sum(1 for s in sessions() if s[0] != session)
+    named = tmux_out("show-options", "-qv", "-t", "=%s:" % session, "@trio_name") if session else ""
     if plain == "1":
-        out("trio · plain session in %s (no project yet)" % tilde(directory))
+        out("trio · plain session%s in %s (no project yet)" % (" '%s'" % named if named else "", tilde(directory)))
         out("  trio project         pick a project: every agent moves there")
     else:
-        out("trio · %s  (%s)" % (os.path.basename(directory), tilde(directory)))
+        out("trio · %s  (%s)" % (named or os.path.basename(directory), tilde(directory)))
         out("  trio project         switch this session to another project")
     out('  team "task"          hand one task to the team          trio help   every command')
     if others:
@@ -765,10 +830,15 @@ def print_help():
 
 
 def header_text():
-    """The comment block at the top of this file (lines 2-38), without the leading '# '."""
+    """The comment block at the top of this file, without the leading '# '."""
     with open(SELF, encoding="utf-8") as f:
-        lines = f.read().split("\n")[1:38]
-    return "\n".join(re.sub(r"^# ?", "", l) for l in lines)
+        lines = f.read().split("\n")[1:]
+    block = []
+    for l in lines:
+        if not l.startswith("#"):
+            break
+        block.append(re.sub(r"^# ?", "", l))
+    return "\n".join(block)
 
 
 # ---------- the session itself --------------------------------------------------------------------
@@ -936,8 +1006,9 @@ def start_session(args):
 
     # send-keys (not a pane command) so a pane drops back to a shell when its agent exits
     local_cmd = agent_cmd("local", 0)
-    if shutil.which("claude"):
-        tmux("send-keys", "-t", claude_pane, "claude", "C-m")
+    claude_cmd = agent_cmd("claude", 0, None if plain else os.path.basename(directory.rstrip("/")))
+    if claude_cmd:
+        tmux("send-keys", "-t", claude_pane, claude_cmd, "C-m")
     if shutil.which("grok"):
         tmux("send-keys", "-t", grok_pane, "grok" + wt, "C-m")
     gemini_cmd = agent_cmd("gemini", 1 if wt else 0)   # one place builds it, so TRIO_GEMINI_APPROVAL applies here too
@@ -983,6 +1054,9 @@ def main(argv):
     if sub == "close":
         need_wsl()
         return close_cmd(rest)
+    if sub == "rename":
+        need_wsl()
+        return rename_cmd(rest)
     if sub == "welcome":
         return welcome()
     if sub == "live":

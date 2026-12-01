@@ -32,6 +32,7 @@ trio project my-app  # ...or name it
 trio my-app          # open a project directly (re-joins its session if one is running)
 trio resume          # running sessions: pick one to go back to
 trio close           # end this session   ·   trio close <name>   ·   trio close --all
+trio rename my-name  # give this session a name; `trio rename` shows it, `trio rename --clear` removes it
 ```
 
 The project list shows the ones you used most recently first, then every git repo under `TRIO_REPOS`;
@@ -39,6 +40,19 @@ type part of a name to narrow it. Moving a session to another project restarts t
 (their conversations end; a plain session moves without asking, a project session asks first). Sessions
 keep running when you close the terminal or press `Ctrl-b d`, so `trio resume` brings one back and
 `trio close` ends the ones you are done with.
+
+`trio rename <name>` gives the session a display name: it appears in the `trio resume` and `trio close`
+lists, in `trio welcome` and on the tmux status bar of that session only, and `trio resume <name>` /
+`trio close <name>` accept it (an exact name, or a unique start of one). The tmux session itself keeps its
+name, so re-joining with `trio <project>` still works. Without a name the project folder is shown, as before.
+A name is at most 40 characters; control characters and `|` are removed.
+
+When trio starts Claude Code in a project session (and when `trio project` moves it) it passes
+`claude -n <folder name>`, so Claude's own prompt box and `/resume` list show the project. That happens only
+if your Claude Code supports `-n/--name` (checked once with `claude --help`); `TRIO_NAME_AGENTS=0` switches it
+off. Grok, Gemini CLI and Codex have no start-up option for a session name, so they stay unnamed (trio does
+not type anything into their panes). `trio rename` does not rename a running Claude; type `/rename <name>` in
+it to match.
 
 Needs macOS, Linux or Windows with WSL2 (see [Windows](#windows)), `python3` (3.9+), `git`, [tmux](https://github.com/tmux/tmux) and at
 least one of the `claude`, `grok`, `gemini` and `codex` CLIs. [Ollama](https://ollama.com) is optional and adds
@@ -264,6 +278,7 @@ as data and never executed. **An environment variable of the same name always wi
 | `TRIO_LOCAL_CMD` | `lask -i` if a local model answers, else a shell | Command for the fourth (local) pane |
 | `TRIO_STDIN_WAIT` | unset (wait for the end of the input) | Seconds `gask`, `xask` and `cask` wait for the *first byte* of piped input before going on without it (they say so on stderr). Unset or `0`: always read to the end, however slow the producer; after 5 s of silence they print one line saying they are waiting. Once data has started it is always read to the end |
 | `TRIO_GEMINI_APPROVAL` | unset (Gemini asks before each edit or command) | `auto_edit` = the Gemini pane edits files without asking; `yolo` = it runs every tool, shell commands included, without asking. Only choose `yolo` if you are happy for Gemini to run any command your shell can |
+| `TRIO_NAME_AGENTS` | `1` | `0` = do not start Claude Code with the project name. By default a project session starts Claude as `claude -n <folder name>` (only if your Claude Code has that flag), so its prompt box and `/resume` list show the project |
 | `TRIO_ON_START` | unset | Command run once in a background `auto` window when a session is created (replaces auto-training) |
 | `TRIO_STATUS` | `1` | `0` = `trio setup` leaves the agents' status rows alone |
 | `TRIO_STATUS_WARN`, `TRIO_STATUS_CRIT` | `50`, `80` | Context % where the status row warns / says compact now |

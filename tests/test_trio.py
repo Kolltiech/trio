@@ -21,7 +21,12 @@ case "$1" in
       *pane_current_path*) echo /elsewhere ;;
     esac ;;
   new-session|split-window|new-window) n=$((n+1)); echo $n > "$TMUX_LOG.n"; echo "%$n" ;;
-  show-options) ;;
+  show-options)
+    case "$*" in
+      *@trio_layout*) echo "$TMUX_LAYOUT" ;;
+      *@trio_name*) echo "$TMUX_NAME" ;;
+    esac ;;
+  list-panes) case "$*" in *@role*) cat "$TMUX_PANES" 2>/dev/null ;; esac ;;
 esac
 exit 0
 '''
@@ -170,7 +175,7 @@ class SessionCommandTests(TrioCase):
     def setUp(self):
         super().setUp()
         # name|attached|created|layout|dir
-        self.listing.write_text("ai-alpha|0|1000|4|/w/alpha\nai-beta|1|1000|4c|/w/beta\nunrelated|0|1000||\n")
+        self.listing.write_text("ai-alpha|0|1000|4||/w/alpha\nai-beta|1|1000|4c||/w/beta\nunrelated|0|1000|||\n")
 
     def test_resume_by_number_name_and_prefix(self):
         r = self.trio("resume", "2")
@@ -469,7 +474,7 @@ class PromptTests(TrioCase):
         self.assertIn("attach-session -t =ai-alpha", log)
 
     def test_prompts_are_silent_when_stdin_is_not_a_terminal(self):
-        self.listing.write_text("ai-a|0|1000|4|/w/a\n")
+        self.listing.write_text("ai-a|0|1000|4||/w/a\n")
         r = self.trio("resume", stdin="1\n")
         self.assertNotIn("session number or name", r.stdout + r.stderr)
         r = self.trio("close", stdin="a\n")
@@ -487,7 +492,7 @@ class PromptTests(TrioCase):
 
 class NoTracebackTests(TrioCase):
     def test_closed_stdin(self):
-        self.listing.write_text("ai-x|0|1|4|/x\n")
+        self.listing.write_text("ai-x|0|1|4||/x\n")
         for sub in ("resume", "close"):
             r = subprocess.run("%s %s %s <&-" % (sys.executable, BIN / "agents", sub), shell=True, capture_output=True,
                                text=True, env=dict(os.environ))
@@ -545,6 +550,134 @@ class LocalNameTests(TrioCase):
         r = self.run_script("team", "--help", stdin="")
         self.assertNotIn("KAI", r.stdout)
         self.assertNotIn('"kai"', r.stdout)
+
+
+class RenameTests(TrioCase):
+    inside = {"TMUX": "/tmp/x,1,0", "TMUX_HERE": "ai-alpha", "TMUX_LAYOUT": "4", "TMUX_PANE": "%9"}
+
+    def test_rename_sets_a_display_name_for_this_session_only(self):
+        r = self.trio("rename", "My", "big | project", env=self.inside)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        log = self.tlog()
+        self.assertIn("set-option -t =ai-alpha: @trio_name My big - project\n", log)
+        self.assertIn("set-option -t =ai-alpha: status-left-length 60", log)
+        self.assertIn("set-option -t =ai-alpha: status-left [My big - project] ", log)
+        self.assertNotIn(" -g ", log)                                 # never a global option
+        self.assertNotIn("rename-session", log)                       # the tmux session keeps its name
+        self.assertIn("/rename My big - project", r.stdout)            # the hint for Claude
+
+    def test_rename_cleans_the_name(self):
+        self.trio("rename", "a\x07b#c" + "x" * 60, env=self.inside)
+        line = [l for l in self.tlog().splitlines() if "@trio_name" in l][0]
+        name = line.split("@trio_name ", 1)[1]
+        self.assertEqual(len(name), 40)
+        self.assertNotIn("\x07", name)
+        self.assertTrue(name.startswith("a b#c"))
+        self.assertIn("status-left [a b##c", self.tlog())              # '#' is escaped for the status bar
+
+    def test_rename_without_a_name_shows_the_current_one_and_clear_removes_it(self):
+        r = self.trio("rename", env=dict(self.inside, TMUX_NAME="Shiny"))
+        self.assertEqual(r.stdout.strip(), "Shiny")
+        r = self.trio("rename", env=self.inside)
+        self.assertEqual(r.stdout.strip(), "alpha")                    # default: the project
+        r = self.trio("rename", "--clear", env=self.inside)
+        self.assertEqual(r.returncode, 0)
+        self.assertIn("set-option -u -t =ai-alpha: @trio_name", self.tlog())
+        self.assertIn("set-option -u -t =ai-alpha: status-left", self.tlog())
+
+    def test_rename_outside_a_trio_session(self):
+        r = self.trio("rename", "x")
+        self.assertEqual(r.returncode, 1)
+        self.assertEqual(len(r.stderr.strip().splitlines()), 1)
+        self.assertNotIn("Traceback", r.stderr)
+        r = self.trio("rename", "x", env={"TMUX": "/tmp/x,1,0", "TMUX_HERE": "ai-alpha"})   # tmux, but not a trio session
+        self.assertEqual(r.returncode, 1)
+        self.assertNotIn("@trio_name", self.tlog())
+
+    def test_resume_and_close_list_and_accept_the_display_name(self):
+        self.listing.write_text("ai-alpha|0|1000|4|Shiny|/w/alpha\nai-beta|0|1000|4||/w/beta\n")
+        r = self.trio("resume", "Shiny")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertIn("Shiny", r.stdout)
+        self.assertIn("beta", r.stdout)
+        self.assertNotIn("alpha ", r.stdout.split("Shiny")[0])
+        self.assertIn("attach-session -t =ai-alpha", self.tlog())
+        self.log.unlink()
+        self.trio("resume", "Shi")                                    # unique prefix
+        self.assertIn("attach-session -t =ai-alpha", self.tlog())
+        self.log.unlink()
+        r = self.trio("close", "Shiny")
+        self.assertIn("closed Shiny", r.stdout)
+        self.assertIn("kill-session -t =ai-alpha", self.tlog())
+        self.assertNotIn("ai-beta", self.tlog())
+
+    def test_an_ambiguous_name_is_an_error_not_a_guess(self):
+        self.listing.write_text("ai-a|0|1000|4|Shiny|/w/a\nai-b|0|1000|4|Shine|/w/b\n")
+        for sub in ("resume", "close"):
+            r = self.trio(sub, "Shi")
+            self.assertEqual(r.returncode, 1, sub)
+            self.assertIn("matches several sessions", r.stderr)
+        self.assertNotIn("attach-session", self.tlog())
+        self.assertNotIn("kill-session", self.tlog())
+
+    def test_welcome_shows_the_name(self):
+        r = self.trio("welcome", env=dict(self.inside, TMUX_NAME="Shiny"))
+        self.assertIn("trio \u00b7 Shiny", r.stdout)
+
+    def test_help_and_header_mention_rename(self):
+        self.assertIn("trio rename", self.trio("help").stdout)
+        self.assertIn("trio rename", self.trio("-h").stdout)
+
+
+class AgentNameTests(TrioCase):
+    def claude_with_name(self):
+        p = self.stubdir / "claude"
+        p.write_text('#!/bin/sh\necho "  -n, --name <name>      Set a display name for this session"\n')
+        p.chmod(0o755)
+
+    def start(self, *args, env=None, cwd=None):
+        r = self.trio(*args, env=env, cwd=cwd)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        return self.tlog()
+
+    def test_a_project_session_starts_claude_with_the_folder_name(self):
+        self.claude_with_name()
+        self.repo("proj")
+        self.assertIn("send-keys -t %1 claude -n proj C-m", self.start("proj"))
+
+    def test_a_folder_name_with_a_space_is_quoted(self):
+        self.claude_with_name()
+        self.repo("my app")
+        self.assertIn("send-keys -t %1 claude -n 'my app' C-m", self.start("my app"))
+
+    def test_a_plain_session_gets_no_name(self):
+        self.claude_with_name()
+        plain = self.tmp / "nogit"
+        plain.mkdir()
+        self.assertIn("send-keys -t %1 claude C-m", self.start(cwd=plain))
+
+    def test_the_switch_turns_it_off(self):
+        self.claude_with_name()
+        self.repo("proj")
+        log = self.start("proj", env={"TRIO_NAME_AGENTS": "0"})
+        self.assertIn("send-keys -t %1 claude C-m", log)
+        self.assertNotIn("-n proj", log)
+
+    def test_a_claude_without_the_flag_is_started_plain(self):
+        self.repo("proj")                                              # the default stub does not mention --name
+        self.assertIn("send-keys -t %1 claude C-m", self.start("proj"))
+
+    def test_project_respawn_names_claude_after_the_new_project(self):
+        self.claude_with_name()
+        self.repo("newproj")
+        (self.tmp / "panes.txt").write_text("%7 claude\n%8 team\n")
+        env = {"TMUX": "/tmp/x,1,0", "TMUX_HERE": "ai-old", "TMUX_LAYOUT": "4", "TMUX_PANE": "%8",
+               "TMUX_PANES": str(self.tmp / "panes.txt")}
+        r = self.trio("project", "-y", "newproj", env=env)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        log = self.tlog()
+        self.assertIn("respawn-pane -k -c %s -t %%7" % (self.repos / "newproj"), log)
+        self.assertIn("send-keys -t %7 claude -n newproj C-m", log)
 
 
 if __name__ == "__main__":

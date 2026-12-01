@@ -44,6 +44,7 @@ CONFIG_KEYS = (
     ("TRIO_LESSONS_MAX_BYTES", "most lesson text injected into a local-model prompt"),
     ("TRIO_MCP_ROOTS", "extra folders (colon separated) the MCP tools may run in, besides where trio-mcp starts"),
     ("TRIO_STDIN_WAIT", "seconds gask/xask/cask wait for the first byte of piped input before going on without it (unset = wait for the end)"),
+    ("TRIO_NAME_AGENTS", "0 = do not start Claude Code with the project name (claude -n <folder>)"),
     ("TRIO_MCP_TIMEOUT", "seconds a trio-mcp tool call may run before it is stopped"),
 )
 
